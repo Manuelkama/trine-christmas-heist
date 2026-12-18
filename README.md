@@ -2,15 +2,98 @@
 
 A browser-based 3D stealth and objective game set in a stylized interpretation of Trine University's Angola campus.
 
-**Current build:** `0.23.2` — current packaged pre-alpha baseline. The maximum-detail rendering and campus upgrade introduced in `0.23.0` is documented below.
+**Current build:** `0.27.0` — map-verification pass against the five
+2026-12-17 audits (see `docs/CAMPUS_RECONSTRUCTION.md` and the included audit scripts).
+
+## v0.27.0 — map verification
+
+- Stadium reframed on its real NW-SE axis: end zones at the NW/SE ends,
+  stands NE/SW, corner floodlights, scoreboard beyond the SE end.
+- Soccer markings only on Weaver Field; Jannen + softball diamonds with
+  home plate NW, grass infields, dirt cutouts, dugouts and backstops.
+- Quad allée no longer crosses Forman Hall; fountain frozen (ice, no jet).
+- Tennis: real 2+4 court groups, full line sets, no pitch underlay.
+- Campus road is Thunder Drive (Park Avenue east of College Street);
+  37 street signs, 21 zebra crosswalks, 19 ground lot-number signs,
+  real parking polygons + lot numbers on the minimap.
+- Buildings: ARC/Hershey and Best/Pellegrino footprints split, Bock and
+  Steel Dynamics footprints added (no dead roof overrides), labels
+  terrain+ridge height, entrances on the right buildings.
+- Colours: grass #719C5D, roads vs parking asphalt split, gold stall
+  lines, turquoise tennis, pale bunkers, frozen ponds, navy end zones,
+  sage roofs render sage, emissives toned, hero cars desaturated.
+- Landmarks: Thunder Dome shell, ARC barrel on its own roof, brick
+  entrance sign at University Avenue, Furth statue, water-tower
+  lettering, railway crossbucks, Reiners flag, bridge T discs/landings,
+  lamp banners on University Avenue (71 total). Trees off fairways/greens.
+- Verify: `npm run validate:campus`, `npm test`, `npm run audit:map`,
+  `npm run sim:headless`.
+
+## v0.26.1 — parking visuals
+
+- Stall lines: thin faded paint from the exact stall transform (side +
+  head lines), cars centred with zero heading jitter. Audit: 2,940
+  stalls, car-to-stall max offset 0.004 m, angle diff 0.
+- Wheel stops: one per stall at the stall head (were at the aisle),
+  1.7 x 0.15 x 0.15 m, grounded; 0 misplaced in audit.
+- Curbs: road curbs no longer placed on service aisles or inside lots;
+  lot perimeter curbs only in runs clearing every road surface.
+- Asphalt texture toned down (blotches/cracks/patches much fainter);
+  fleet scaled to fit stalls and desaturated toward realistic colours.
+
+## v0.26.0 — windows + parking intelligence
+
+- Windows: facade textures no longer draw windows; the instanced overlay
+  (frames/lintels/sills/mullions, 3.4 m bays, 3.6 m floors) is the single
+  window system, so no window sits on top of another window.
+- Parking: each lot's orientation comes from its polygon principal axis;
+  double-loaded rows (5.0 m stalls + 6.0 m driving aisle), stalls
+  perpendicular to the aisle, cars nose-to-aisle consistently per row,
+  stall lines drawn from the same grid cars park in. Audit: 100% of cars
+  inside parking polygons, 0 overlaps. Too-small lots left empty.
 **Target:** up to 12 players, desktop + mobile, seven game modes.
 
 > This is a fictional game world, not a campus-navigation tool. The geometry is a simplified, non-surveyed game layout. Players should not use the game to trespass, enter restricted buildings, or approach real people.
 
-## v0.23.2 — packaged baseline
+## v0.25.0 — e-scooters + camera floor clamp
 
-- Release metadata is aligned across `package.json`, `package-lock.json`, `GAME_CONFIG`, and this README.
-- GitHub Actions runs the campus-data validator before gameplay tests and the production build.
+- 14 e-scooters scattered at deterministic-random clear spots just off
+  paths/roads (never on pavements, in buildings/props, or on gameplay
+  points), teal dots on the minimap (grey = dead). Walk into one to ride:
+  11 m/s top speed (sprint is 7.0), smooth accel/turn, lean into turns,
+  analog throttle on the joystick. Battery is 60 seconds of riding per
+  scooter and persists where you leave it — no recharge, dead stays dead.
+  E / INTERACT button / Space hops off; the scooter stays where left.
+  Battery pill shows only while riding. Guards still detect you, faster
+  (x1.35 rate, noise at speed). Works in all 7 modes; multiplayer avatar
+  sync carries a riding flag.
+- Camera can no longer pass through the floor: camera y is clamped to at
+  least terrain height + 0.6 m every frame.
+
+## v0.24.0 — web visual ceiling
+
+- Lighting: winter-afternoon sun (34°, longer shadows, shade ~49% of
+  sunlit for contact feel), gradient sky dome with exact fog/horizon
+  match, outdoor-sky IBL (environmentIntensity 0.34), texel-snapped
+  shadow follow (no edge swimming), pixel budget 3.7 Mpx, no bloom /
+  no blinding light. SSAO deliberately not added (composer would cost
+  MSAA + double draw calls).
+- Materials: 1024² procedural PBR-ish canvas textures (brick at true
+  scale, asphalt, concrete slabs, green grass, shingle roofs) with
+  bump + roughness maps, anisotropy 16; parking tiling bug fixed.
+- Geometry: +16,607 instanced detail instances (55,904 total, +2 draw
+  calls): lintels/reveals/jambs/pilasters, benches, bike racks,
+  hydrants, bus shelters, planters, bollards, 130 new trees, car
+  mirrors/roof snow/plates; hero-car stall overlaps 6 → 0. Grounding
+  max offset 0.078 m, placement violations 0.
+- Characters: colour audit never blank, per-part fallback colours,
+  pack animation rebuilt (knee/elbow signs, real squat, pose blends),
+  props hand-tracked, Storm tail, Demon wings flap, guard cone apex at
+  torch lens, students distinct from guards and each other.
+- Effects: two-layer snowfall (6.5× near-camera density), footprints
+  in snow, breath puffs, glow motes capped 0.26, pooled window
+  shatter wired into Window Panic. Compact transparent HUD, embedded
+  music, multiplayer rooms, 7 modes preserved.
 
 ## v0.23.0 — maximum-detail quality upgrade
 
@@ -33,7 +116,7 @@ A browser-based 3D stealth and objective game set in a stylized interpretation o
 - Multiplayer: no ghost avatars after a player leaves; old sessions closed before host/join.
 - A capture can no longer add time; decoy sits on the terrain.
 
-## v0.22.0 — full audit + fix
+## v0.22.0 — full audit + fix (see ../AUDIT-CHECKLIST-v0.22.0.md)
 
 - **Music radio in-game.** 28-track hip-hop→country playlist (Sexyy Red,
   Drake, Future, Morgan Wallen, Cotton Eye Joe, Dua Lipa, Rihanna,

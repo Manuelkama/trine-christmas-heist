@@ -21,6 +21,7 @@ export function heightAt(x, z) {
 let PLACEMENT = null;
 let ENTRANCES = [];
 let LAMP_POSITIONS = [];
+let BANNER_LAMP_KEYS = new Set();
 let CROSSINGS = [];
 const tag = (object, kind) => { object.userData.kind = kind; return object; };
 // Terrain min/max sampled along a polyline of [x, z] points.
@@ -52,8 +53,35 @@ function buildingBaseY(building) {
   }
   return buildingBaseCache.get(building);
 }
+const polyAreaCache = new Map();
+function polyArea(poly) {
+  if (!polyAreaCache.has(poly)) {
+    let a = 0;
+    for (let i = 0; i < poly.length; i += 1) {
+      const [x, z] = poly[i]; const [x2, z2] = poly[(i + 1) % poly.length];
+      a += x * z2 - x2 * z;
+    }
+    polyAreaCache.set(poly, Math.abs(a / 2));
+  }
+  return polyAreaCache.get(poly);
+}
+// Roof/height overrides apply to the real building, not to small satellite
+// fragments that share its name: a fragment qualifies only if it is at
+// least 300 m2 or is the largest footprint carrying that name (Bock's
+// split block is small but is the only Bock footprint).
+function overrideApplies(building, namePart) {
+  if (!building.name || !building.name.includes(namePart)) return false;
+  if (polyArea(building.poly) >= 300) return true;
+  return BUILDINGS.every((other) => other === building
+    || !other.name.includes(namePart)
+    || polyArea(other.poly) <= polyArea(building.poly));
+}
 function buildingHeight(building) {
-  return (HEIGHT_OVERRIDES.find(([n]) => building.name.includes(n)) || [null, building.h])[1];
+  const override = HEIGHT_OVERRIDES.find(([n]) => overrideApplies(building, n));
+  return override ? override[1] : building.h;
+}
+function roofOverrideFor(building) {
+  return ROOF_OVERRIDES.find(([n]) => overrideApplies(building, n)) || null;
 }
 function buildingTopY(namePart) {
   const building = BUILDINGS.find((b) => b.name && b.name.includes(namePart));
@@ -190,229 +218,554 @@ const mat = (color, options = {}) => new THREE.MeshStandardMaterial({ color, rou
 // sense campus decoration: street-name signs, lamps with navy banners, hedges,
 // parked cars, fences, goals, wreaths and string lights.
 
-const PALETTES = {
+export const PALETTES = {
   // Colours modelled from Trine's official illustrated campus map
   // (map.trine.edu, observed as reference notes): orange-red brick, sage
   // patinated-copper roofs on the historic core, taupe/charcoal/white flat
   // roofs on modern blocks, grey-brown residence roofs, white athletics roofs.
-  Academic: { wall: '#b65a4a', roof: '#7a9a8a', style: 'brick' },
-  Administrative: { wall: '#b65a4a', roof: '#7a9a8a', style: 'brick' },
+  // Roof nominals are pre-compensated for roofMat's tint (x1.32 over the
+  // mid-grey shingle map): sage nominal #a7c5b5 renders as the illustrated
+  // map's #8fa998; charcoal/taupe nominals render at their named values.
+  Academic: { wall: '#b65a4a', roof: '#a7c5b5', style: 'brick' },
+  Administrative: { wall: '#b65a4a', roof: '#a7c5b5', style: 'brick' },
   Athletics: { wall: '#d8c3a5', roof: '#f0efe8', style: 'panel' },
-  'Student Life and Dining': { wall: '#b65a4a', roof: '#5a5148', style: 'brick' },
-  'Student Residences': { wall: '#b06a52', roof: '#6b6259', style: 'residence' },
-  'Guest Housing': { wall: '#c9b8a4', roof: '#6b6259', style: 'residence' },
-  Engineering: { wall: '#c9bba8', roof: '#3a3f44', style: 'glass' },
-  '': { wall: '#b8a894', roof: '#6b6259', style: 'panel' },
+  'Student Life and Dining': { wall: '#b65a4a', roof: '#6a5f57', style: 'brick' },
+  'Student Residences': { wall: '#bc6f52', roof: '#7d736b', style: 'residence' },
+  'Guest Housing': { wall: '#c9b8a4', roof: '#7d736b', style: 'residence' },
+  Engineering: { wall: '#c9bba8', roof: '#454b52', style: 'glass' },
+  '': { wall: '#b8a894', roof: '#7d736b', style: 'panel' },
 };
 // Per-building roof treatment as drawn on the illustrated map:
 // [name match, roof colour, 'pitched' | 'flat']
-const ROOF_OVERRIDES = [
-  ['Best Hall', '#cbbfa9', 'flat'],
+export const ROOF_OVERRIDES = [
+  ['Best Hall', '#ecdec9', 'flat'], // taupe, tint-compensated
   ['James University Center', '#f2f0e9', 'flat'],
-  ['Thunder Ice Arena', '#b9cbd6', 'flat'],
-  ['Hershey Hall', '#3a3f44', 'flat'],
-  ['Fabiani Hall', '#5a5148', 'pitched'],
-  ['MTI Center', '#edede6', 'pitched'],
-  ['Athletic and Recreation Center', '#f4f4f0', 'pitched'],
-  ['Sponsel', '#3a3f44', 'pitched'],
-  ['Bock Center', '#f2f0e9', 'flat'],
-  ['Steel Dynamics Inc. Center', '#c9bba8', 'flat'],
-  ['T. Furth Center', '#93ac9c', 'pitched'],
-  ['Forman Hall', '#8fa998', 'pitched'],
+  ['Thunder Ice Arena', '#d7ecfe', 'flat'], // renders pale blue-grey #b9cbd6
+  ['Hershey Hall', '#454b52', 'flat'], // charcoal, tint-compensated
+  ['Fabiani Hall', '#6a5f57', 'pitched'],
+  ['MTI Center', '#edede6', 'gable'], // white gable, not hip
+  ['Athletic and Recreation Center', '#f4f4f0', 'flat'], // barrel sits on cap
+  ['Sponsel', '#454b52', 'pitched'],
+  ['Bock Center', '#f2f0e9', 'flat'], // white
+  ['Steel Dynamics Inc. Center', '#eadac8', 'flat'], // taupe, tint-compensated
+  ['Pellegrino', '#eadac8', 'flat'],
+  ['T. Furth Center', '#abc8ba', 'pitched'],
+  ['Forman Hall', '#a7c5b5', 'pitched'], // renders sage #8fa998
 ];
-const HEIGHT_OVERRIDES = [
+export const HEIGHT_OVERRIDES = [
   ['James University Center', 11], ['Forman Hall', 10], ['Best Hall', 12],
   ['T. Furth Center', 12], ['Thunder Ice Arena', 15], ['MTI Center', 14],
   ['Athletic and Recreation Center', 16], ['Hershey Hall', 10], ['Fabiani Hall', 12],
+  ['Reiners Hall', 11], // was 14 m purely from the footprint-area tier
 ];
 const PITCHED = new Set(['Academic', 'Administrative', 'Student Residences', 'Guest Housing', 'Student Life and Dining']);
 
 // ---------- procedural textures ----------
-function canvasTexture(size, draw, repeatX = 1, repeatY = 1) {
+// Materials pass: higher-res PBR-ish canvas surfaces. Each surface gets a
+// colour map plus bump/roughness maps derived from the same drawing (facades
+// draw all four passes explicitly so glass stays smooth and recessed).
+// Drawing is seeded (identical every load, passes stay aligned) and wrapped
+// at the tile edges, so repeats have no seams. Anisotropy 16 is the desktop
+// WebGL maximum; three clamps it to the GPU limit, keeping ground detail
+// sharp at grazing angles from player height.
+const rng = (seed) => () => {
+  seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+  let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+};
+const makeCanvas = (size) => {
   const c = document.createElement('canvas');
   c.width = size; c.height = size;
-  draw(c.getContext('2d'), size);
-  const tex = new THREE.CanvasTexture(c);
+  return c;
+};
+function texFrom(canvas, repeatX = 1, repeatY = 1, srgb = true) {
+  const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(repeatX, repeatY);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 16;
   return tex;
 }
-const noiseOn = (g, size, alpha, n = 2600) => {
-  for (let i = 0; i < n; i += 1) {
-    const v = Math.random();
-    g.fillStyle = v > 0.5 ? `rgba(255,255,255,${alpha})` : `rgba(30,40,50,${alpha})`;
-    g.fillRect(Math.random() * size, Math.random() * size, 2, 2);
+const hexRgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+const clamp255 = (v) => Math.max(0, Math.min(255, Math.round(v)));
+const shade = (hex, f, warm = 0) => {
+  const [r, g, b] = hexRgb(hex);
+  return `rgb(${clamp255(r * f + warm)},${clamp255(g * f)},${clamp255(b * f - warm)})`;
+};
+const mixHex = (a, b, t) => {
+  const ca = hexRgb(a); const cb = hexRgb(b);
+  return `rgb(${ca.map((v, i) => clamp255(v + (cb[i] - v) * t)).join(',')})`;
+};
+// Run a draw callback at all 9 wrap offsets so shapes crossing an edge
+// reappear on the opposite side: seamless tiling.
+const wrapped = (g, s, fn) => {
+  for (const dx of [-s, 0, s]) {
+    for (const dy of [-s, 0, s]) {
+      g.save(); g.translate(dx, dy); fn(); g.restore();
+    }
   }
 };
-// Base ground is winter grass: green first, only a light snow dusting.
-const groundTexture = () => canvasTexture(512, (g, s) => {
-  g.fillStyle = '#67854f'; g.fillRect(0, 0, s, s);
-  for (let i = 0; i < 46; i += 1) {
-    g.fillStyle = i % 2
-      ? `rgba(52,74,40,${0.08 + Math.random() * 0.12})`
-      : `rgba(226,236,214,${0.04 + Math.random() * 0.07})`;
-    g.beginPath(); g.ellipse(Math.random() * s, Math.random() * s, 18 + Math.random() * 42, 8 + Math.random() * 18, Math.random() * 3, 0, 7); g.fill();
+// Batched speckle dots (aggregate, grain, salt) in one path per offset.
+function speckle(g, s, rand, n, style, rMin, rMax) {
+  const dots = [];
+  for (let i = 0; i < n; i += 1) {
+    dots.push([rand() * s, rand() * s, rMin + rand() * (rMax - rMin)]);
   }
-  // Mow stripes + worn patches + individual blade speckle.
-  for (let i = 0; i < 8; i += 1) {
-    g.fillStyle = i % 2 ? 'rgba(255,255,240,0.045)' : 'rgba(24,44,24,0.05)';
-    g.fillRect(0, i * s / 8, s, s / 8);
+  g.fillStyle = style;
+  wrapped(g, s, () => {
+    g.beginPath();
+    for (const [x, y, r] of dots) g.rect(x, y, r, r);
+    g.fill();
+  });
+}
+// Soft tonal blotches (wear, stains, snow dusting, moss).
+function blotches(g, s, rand, n, style, rMin, rMax) {
+  const spots = [];
+  for (let i = 0; i < n; i += 1) {
+    spots.push([rand() * s, rand() * s, rMin + rand() * (rMax - rMin), rand() * 3]);
   }
-  for (let i = 0; i < 26; i += 1) {
-    g.fillStyle = `rgba(122,104,66,${0.05 + Math.random() * 0.08})`;
-    g.beginPath(); g.ellipse(Math.random() * s, Math.random() * s, 6 + Math.random() * 20, 4 + Math.random() * 9, Math.random() * 3, 0, 7); g.fill();
-  }
-  for (let i = 0; i < 5200; i += 1) {
-    g.strokeStyle = Math.random() > 0.5 ? 'rgba(140,170,96,0.5)' : 'rgba(46,70,38,0.5)';
-    const x = Math.random() * s; const y = Math.random() * s;
-    g.beginPath(); g.moveTo(x, y); g.lineTo(x + (Math.random() - 0.5) * 3, y - 2 - Math.random() * 3); g.stroke();
-  }
-  noiseOn(g, s, 0.07, 4200);
-}, 90, 76);
-const asphaltTexture = () => canvasTexture(512, (g, s) => {
-  g.fillStyle = '#767e85'; g.fillRect(0, 0, s, s);
-  noiseOn(g, s, 0.14, 5200);
-  g.strokeStyle = 'rgba(20,26,30,0.35)'; g.lineWidth = 2;
-  g.beginPath(); g.moveTo(0, 128); g.lineTo(s, 128); g.stroke();
-  // Tar patches, cracks and aggregate speckle.
-  for (let i = 0; i < 7; i += 1) {
-    g.fillStyle = `rgba(38,44,48,${0.16 + Math.random() * 0.16})`;
-    g.fillRect(Math.random() * s, Math.random() * s, 40 + Math.random() * 110, 26 + Math.random() * 60);
-  }
-  g.strokeStyle = 'rgba(24,28,30,0.55)'; g.lineWidth = 1.4;
-  for (let i = 0; i < 9; i += 1) {
-    let x = Math.random() * s; let y = Math.random() * s;
-    g.beginPath(); g.moveTo(x, y);
-    for (let k = 0; k < 6; k += 1) { x += (Math.random() - 0.5) * 70; y += (Math.random() - 0.5) * 70; g.lineTo(x, y); }
-    g.stroke();
-  }
-  noiseOn(g, s, 0.1, 3000);
-}, 1, 1);
-const concreteTexture = () => canvasTexture(512, (g, s) => {
-  g.fillStyle = '#e9e4d6'; g.fillRect(0, 0, s, s);
-  noiseOn(g, s, 0.07);
-  g.strokeStyle = 'rgba(90,95,90,0.55)'; g.lineWidth = 3;
-  g.strokeRect(0, 0, s, s);
-  g.beginPath(); g.moveTo(0, 128); g.lineTo(s, 128); g.stroke();
-  // Expansion joints both ways, stains and edge wear.
-  g.lineWidth = 2;
-  for (const v of [256, 384]) {
-    g.beginPath(); g.moveTo(0, v); g.lineTo(s, v); g.stroke();
-    g.beginPath(); g.moveTo(v, 0); g.lineTo(v, s); g.stroke();
-  }
-  for (let i = 0; i < 18; i += 1) {
-    g.fillStyle = `rgba(110,104,88,${0.05 + Math.random() * 0.09})`;
-    g.beginPath(); g.ellipse(Math.random() * s, Math.random() * s, 12 + Math.random() * 40, 6 + Math.random() * 16, Math.random() * 3, 0, 7); g.fill();
-  }
-}, 1, 1);
-const grassTexture = (base) => canvasTexture(512, (g, s) => {
-  g.fillStyle = base; g.fillRect(0, 0, s, s);
-  for (let i = 0; i < 60; i += 1) {
-    g.fillStyle = `rgba(232,240,225,${0.03 + Math.random() * 0.07})`;
-    g.beginPath(); g.ellipse(Math.random() * s, Math.random() * s, 14 + Math.random() * 36, 6 + Math.random() * 14, Math.random() * 3, 0, 7); g.fill();
-  }
-  for (let i = 0; i < 6; i += 1) {
-    g.fillStyle = i % 2 ? 'rgba(255,255,240,0.05)' : 'rgba(20,40,20,0.055)';
-    g.fillRect(i * s / 6, 0, s / 6, s);
-  }
-  for (let i = 0; i < 3800; i += 1) {
-    g.strokeStyle = Math.random() > 0.5 ? 'rgba(150,180,104,0.45)' : 'rgba(40,64,34,0.45)';
-    const x = Math.random() * s; const y = Math.random() * s;
-    g.beginPath(); g.moveTo(x, y); g.lineTo(x + (Math.random() - 0.5) * 3, y - 2 - Math.random() * 3); g.stroke();
-  }
-  noiseOn(g, s, 0.08, 3400);
-}, 0.06, 0.06);
-
-// Facade tile = 4 windows wide, 2 floors. ExtrudeGeometry wall UVs are in metres,
-// so repeat maps one tile per 13 m horizontally and 7.2 m vertically.
-function facadeMaps(base, style) {
-  const draw = (emissive) => (g, s) => {
-    g.fillStyle = emissive ? '#000000' : base; g.fillRect(0, 0, s, s);
-    if (!emissive && (style === 'brick' || style === 'residence')) {
-      g.strokeStyle = 'rgba(60,30,22,0.38)'; g.lineWidth = 1;
-      for (let y = 0; y <= s; y += 7) { g.beginPath(); g.moveTo(0, y); g.lineTo(s, y); g.stroke(); }
-      for (let y = 0, row = 0; y < s; y += 7, row += 1) {
-        for (let x = (row % 2) * 15; x < s; x += 30) { g.beginPath(); g.moveTo(x, y); g.lineTo(x, y + 7); g.stroke(); }
-      }
-      g.fillStyle = 'rgba(242,236,224,0.92)'; g.fillRect(0, 0, s, 8);
-      g.fillStyle = 'rgba(70,45,35,0.55)'; g.fillRect(0, s - 10, s, 10);
-    } else if (!emissive && style === 'panel') {
-      g.strokeStyle = 'rgba(70,74,76,0.5)'; g.lineWidth = 2;
-      for (let x = 0; x <= s; x += 42) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, s); g.stroke(); }
-      g.beginPath(); g.moveTo(0, 128); g.lineTo(s, 128); g.stroke();
+  g.fillStyle = style;
+  wrapped(g, s, () => {
+    for (const [x, y, r, rot] of spots) {
+      g.beginPath(); g.ellipse(x, y, r, r * 0.45, rot, 0, 7); g.fill();
     }
-    for (let floor = 0; floor < 2; floor += 1) {
-      for (let i = 0; i < 4; i += 1) {
-        const x = 18 + i * 62; const y = 34 + floor * 118;
-        const seed = i * 7 + floor * 13;
-        const lit = seed % 5 < 2;
-        const shade = seed % 3;
-        if (style === 'glass') {
-          g.fillStyle = emissive
-            ? (lit ? ['#8a6a34', '#a67c3a', '#75582c'][shade] : '#10181c')
-            : (lit ? ['#8aa2ac', '#7d94a0', '#93a8ae'][shade] : ['#39545e', '#2f4854', '#435f6a'][shade]);
-          g.fillRect(x - 13, y - 20, 60, 96);
-          if (!emissive && !lit) { // diagonal sky reflection on dark glass
-            g.fillStyle = 'rgba(210,228,236,0.28)';
-            g.beginPath(); g.moveTo(x - 13, y + 40); g.lineTo(x + 20, y - 20);
-            g.lineTo(x + 36, y - 20); g.lineTo(x + 3, y + 40); g.closePath(); g.fill();
+  });
+}
+// Jagged hairline cracks.
+function cracks(g, s, rand, n, style, width) {
+  const lines = [];
+  for (let i = 0; i < n; i += 1) {
+    let x = rand() * s; let y = rand() * s;
+    const pts = [[x, y]];
+    for (let k = 0; k < 6; k += 1) {
+      x += (rand() - 0.5) * s * 0.14; y += (rand() - 0.5) * s * 0.14;
+      pts.push([x, y]);
+    }
+    lines.push(pts);
+  }
+  g.strokeStyle = style; g.lineWidth = width;
+  wrapped(g, s, () => {
+    for (const pts of lines) {
+      g.beginPath();
+      pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+      g.stroke();
+    }
+  });
+}
+// Grayscale map derived from the colour canvas luminance at lower res:
+// bump (dark = recessed: mortar, joints, cracks) or roughness.
+function deriveCanvas(source, size, fn) {
+  const c = makeCanvas(size);
+  const g = c.getContext('2d');
+  g.drawImage(source, 0, 0, size, size);
+  const img = g.getImageData(0, 0, size, size);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const lum = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) / 255;
+    const v = clamp255(fn(lum));
+    d[i] = v; d[i + 1] = v; d[i + 2] = v; d[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  return c;
+}
+// One surface = 1024 colour + 256 bump + 256 roughness (bump/rough are
+// low-frequency, so quarter res keeps GPU memory in check).
+function surfaceMaps(size, repeatX, repeatY, draw, roughFn) {
+  const canvas = makeCanvas(size);
+  draw(canvas.getContext('2d'), size);
+  return {
+    map: texFrom(canvas, repeatX, repeatY),
+    bumpMap: texFrom(deriveCanvas(canvas, 256, (lum) => 36 + lum * 184), repeatX, repeatY, false),
+    roughnessMap: texFrom(deriveCanvas(canvas, 256, roughFn), repeatX, repeatY, false),
+  };
+}
+const cloneMaps = (maps, repeatX, repeatY) => Object.fromEntries(
+  Object.entries(maps).map(([key, tex]) => {
+    const clone = tex.clone();
+    clone.repeat.set(repeatX, repeatY);
+    clone.needsUpdate = true;
+    return [key, clone];
+  }),
+);
+
+// Grass drawing shared by the base ground (full colour) and the land-kind
+// grass (pale sage map tinted per kind by material colour, so one texture
+// set serves every green). Winter grass stays GREEN first: only a light
+// snow dusting, never a white blanket.
+function drawGrass(g, s, rand, pal, stripes) {
+  g.fillStyle = pal.base; g.fillRect(0, 0, s, s);
+  blotches(g, s, rand, 42, pal.darkPatch, s * 0.05, s * 0.13);
+  blotches(g, s, rand, 34, pal.lightPatch, s * 0.04, s * 0.1);
+  blotches(g, s, rand, 16, pal.earth, s * 0.02, s * 0.055);
+  blotches(g, s, rand, 26, pal.snow, s * 0.03, s * 0.09);
+  if (stripes) { // faint mow stripes; integer count tiles seamlessly
+    for (let i = 0; i < 8; i += 1) {
+      g.fillStyle = i % 2 ? 'rgba(255,255,240,0.04)' : 'rgba(24,44,24,0.045)';
+      g.fillRect(0, i * s / 8, s, s / 8);
+    }
+  }
+  // Individual blades, batched by tone.
+  for (const style of [pal.bladeDark, pal.bladeLight]) {
+    const blades = [];
+    for (let i = 0; i < 3400; i += 1) {
+      blades.push([rand() * s, rand() * s, (rand() - 0.5) * 4, 3 + rand() * 5]);
+    }
+    g.strokeStyle = style; g.lineWidth = 1.6;
+    wrapped(g, s, () => {
+      g.beginPath();
+      for (const [x, y, lean, len] of blades) {
+        g.moveTo(x, y); g.lineTo(x + lean, y - len);
+      }
+      g.stroke();
+    });
+  }
+  speckle(g, s, rand, 2600, pal.grain, 1, 2.2);
+}
+export const GROUND_PAL = {
+  // Winterised illustrated-map grass (map #7dbe5f-#8ccb6e pulled down for
+  // winter light; was olive #5f7f4a at half the reference luminance).
+  base: '#719c5d', darkPatch: 'rgba(44,66,34,0.16)', lightPatch: 'rgba(148,174,104,0.13)',
+  earth: 'rgba(120,102,64,0.10)', snow: 'rgba(237,242,247,0.13)',
+  bladeDark: 'rgba(62,92,48,0.45)', bladeLight: 'rgba(168,198,128,0.45)',
+  grain: 'rgba(30,48,26,0.18)',
+};
+const GRASS_PAL = { // pale, for material-colour tinting per land kind
+  base: '#aebc96', darkPatch: 'rgba(112,134,84,0.20)', lightPatch: 'rgba(198,212,170,0.18)',
+  earth: 'rgba(170,152,112,0.12)', snow: 'rgba(234,240,226,0.14)',
+  bladeDark: 'rgba(92,114,66,0.55)', bladeLight: 'rgba(208,224,178,0.5)',
+  grain: 'rgba(84,104,60,0.18)',
+};
+// Base ground plane UVs are 0..1 over 1280x1072 m: repeat keeps one tile
+// per ~14 m (1024 px => ~72 px/m at player height).
+let groundSurface = null;
+const groundMat = () => {
+  if (!groundSurface) {
+    groundSurface = surfaceMaps(1024, 90, 76,
+      (g, s) => drawGrass(g, s, rng(101), GROUND_PAL, true),
+      (lum) => 238 + lum * 17);
+  }
+  return new THREE.MeshStandardMaterial({ ...groundSurface, roughness: 1, bumpScale: 0.12 });
+};
+// Land polygons carry metre UVs: repeat 0.08 = one tile per 12.5 m.
+let grassSurface = null;
+const grassMat = (base) => {
+  if (!grassSurface) {
+    grassSurface = surfaceMaps(1024, 0.08, 0.08,
+      (g, s) => drawGrass(g, s, rng(202), GRASS_PAL, false),
+      (lum) => 238 + lum * 17);
+  }
+  // Tint compensates the pale map so the result lands near the kind colour.
+  const color = new THREE.Color(base).multiplyScalar(2.1);
+  return new THREE.MeshStandardMaterial({
+    ...grassSurface, color, roughness: 1, bumpScale: 0.1, side: THREE.DoubleSide,
+  });
+};
+
+// Asphalt: grey aggregate, tar patches/seams, cracks, oil stains, road salt.
+// Road ribbons have UV u across the width, v = distance/9, so one tile is
+// road-width x 9 m; parking polygons have metre UVs and clone the same
+// canvases at repeat 1/9 for the same 9 m tile (previously parking tiled
+// every 1 m). Dark tar/oil reads smoother in the roughness map.
+// Roads and parking are different greys on the illustrated map (light-grey
+// roads #8b949a, mid-grey parking #7e868c); one texture recipe, two bases.
+const asphaltSurfaces = new Map();
+const getAsphalt = (base = '#8b949a') => {
+  if (!asphaltSurfaces.has(base)) {
+    asphaltSurfaces.set(base, surfaceMaps(1024, 1, 1, (g, s) => {
+      const rand = rng(303);
+      g.fillStyle = base; g.fillRect(0, 0, s, s);
+      blotches(g, s, rand, 14, 'rgba(52,58,64,0.06)', s * 0.06, s * 0.16);
+      blotches(g, s, rand, 12, 'rgba(150,158,164,0.05)', s * 0.05, s * 0.12);
+      blotches(g, s, rand, 4, 'rgba(34,38,42,0.05)', s * 0.03, s * 0.07); // oil
+      // Faint wheel-track polishing.
+      for (const fx of [0.27, 0.73]) {
+        g.fillStyle = 'rgba(40,46,52,0.07)';
+        g.fillRect(s * (fx - 0.09), 0, s * 0.18, s);
+      }
+      // Tar repair patches.
+      for (let i = 0; i < 3; i += 1) {
+        const x = rand() * s; const y = rand() * s;
+        const w = s * (0.1 + rand() * 0.2); const h = s * (0.07 + rand() * 0.13);
+        const rot = (rand() - 0.5) * 0.24;
+        g.fillStyle = `rgba(38,44,48,${0.07 + rand() * 0.05})`;
+        wrapped(g, s, () => {
+          g.save(); g.translate(x, y); g.rotate(rot); g.fillRect(-w / 2, -h / 2, w, h); g.restore();
+        });
+      }
+      cracks(g, s, rand, 4, 'rgba(22,26,30,0.18)', 1.2);
+      // Transverse expansion seam at the tile edge (every 9 m on roads).
+      g.fillStyle = 'rgba(24,28,32,0.22)'; g.fillRect(0, 0, s, 3);
+      g.fillStyle = 'rgba(190,198,204,0.25)'; g.fillRect(0, 4, s, 2);
+      speckle(g, s, rand, 5200, 'rgba(196,204,210,0.10)', 1, 2.6); // pale aggregate
+      speckle(g, s, rand, 5200, 'rgba(30,36,42,0.10)', 1, 2.6); // dark aggregate
+      speckle(g, s, rand, 900, 'rgba(232,238,240,0.16)', 1, 2); // road salt
+    }, (lum) => 196 + lum * 59));
+  }
+  return asphaltSurfaces.get(base);
+};
+const asphaltMat = () => new THREE.MeshStandardMaterial({
+  ...getAsphalt('#8b949a'), roughness: 1, bumpScale: 0.14, side: THREE.DoubleSide,
+});
+const parkingMat = () => new THREE.MeshStandardMaterial({
+  ...cloneMaps(getAsphalt('#7e868c'), 1 / 9, 1 / 9), roughness: 1, bumpScale: 0.14, side: THREE.DoubleSide,
+});
+
+// Cream concrete paths: 2x2 slabs per tile. Path ribbons are ~2.6 m wide
+// with v = distance/9, so repeatY 3.5 makes slabs ~1.3 m square.
+let concreteSurface = null;
+const concreteMat = () => {
+  if (!concreteSurface) {
+    concreteSurface = surfaceMaps(1024, 1, 3.5, (g, s) => {
+      const rand = rng(404);
+      g.fillStyle = '#e9e4d6'; g.fillRect(0, 0, s, s);
+      for (let i = 0; i < 2; i += 1) { // per-slab tint drift
+        for (let j = 0; j < 2; j += 1) {
+          g.fillStyle = `rgba(${rand() > 0.5 ? '255,250,236' : '168,158,134'},${0.05 + rand() * 0.06})`;
+          g.fillRect(i * s / 2, j * s / 2, s / 2, s / 2);
+        }
+      }
+      blotches(g, s, rand, 22, 'rgba(112,104,86,0.10)', s * 0.04, s * 0.11);
+      blotches(g, s, rand, 14, 'rgba(240,244,238,0.12)', s * 0.03, s * 0.08); // snow dust
+      cracks(g, s, rand, 5, 'rgba(96,92,80,0.4)', 1.6);
+      speckle(g, s, rand, 4200, 'rgba(120,112,94,0.16)', 1, 2.2);
+      speckle(g, s, rand, 3000, 'rgba(255,252,242,0.18)', 1, 2);
+      // Expansion joints: dark groove + light bevel, on slab boundaries.
+      for (const v of [0, s / 2]) {
+        g.fillStyle = 'rgba(92,90,80,0.55)';
+        g.fillRect(v - 3, 0, 6, s); g.fillRect(0, v - 3, s, 6);
+        g.fillStyle = 'rgba(255,252,240,0.45)';
+        g.fillRect(v + 3, 0, 2, s); g.fillRect(0, v + 3, s, 2);
+      }
+    }, (lum) => 222 + lum * 33);
+  }
+  return new THREE.MeshStandardMaterial({
+    ...concreteSurface, roughness: 1, bumpScale: 0.1, side: THREE.DoubleSide,
+  });
+};
+
+// Roofs: one neutral shingle/membrane texture tinted by each roof colour
+// (sage copper, charcoal, taupe, snow-white athletics). Roof UVs are in
+// metres (shape/extrude caps), so repeat 0.22 = one tile per ~4.5 m and a
+// shingle course reads ~0.28 m. Map is mid-grey, so even white roofs land
+// near #e2e2de after tinting: bright, never blinding.
+let roofSurface = null;
+const roofMats = new Map();
+function roofMat(color, side) {
+  const key = `${color}|${side || ''}`;
+  if (!roofMats.has(key)) {
+    if (!roofSurface) {
+      roofSurface = surfaceMaps(512, 0.22, 0.22, (g, s) => {
+        const rand = rng(505);
+        g.fillStyle = '#c2c2be'; g.fillRect(0, 0, s, s);
+        const rowH = s / 16;
+        for (let row = 0; row < 16; row += 1) {
+          g.fillStyle = `rgba(${row % 2 ? '255,255,252' : '96,100,98'},${0.05 + rand() * 0.05})`;
+          g.fillRect(0, row * rowH, s, rowH);
+          g.fillStyle = 'rgba(58,60,58,0.38)'; // course shadow line
+          g.fillRect(0, (row + 1) * rowH - 3, s, 3);
+          g.fillStyle = 'rgba(255,255,250,0.20)';
+          g.fillRect(0, row * rowH, s, 2);
+          g.fillStyle = 'rgba(70,72,70,0.30)'; // staggered tab seams
+          for (let x = (row % 2) * s / 16; x < s; x += s / 8) {
+            g.fillRect(x, row * rowH, 2, rowH);
           }
-          if (!emissive) {
-            g.strokeStyle = 'rgba(238,242,240,0.95)'; g.lineWidth = 3; g.strokeRect(x - 13, y - 20, 60, 96);
-            g.beginPath(); g.moveTo(x + 17, y - 20); g.lineTo(x + 17, y + 76); g.stroke();
-            g.beginPath(); g.moveTo(x - 13, y + 28); g.lineTo(x + 47, y + 28); g.stroke();
+        }
+        blotches(g, s, rand, 18, 'rgba(240,244,242,0.20)', s * 0.05, s * 0.13); // snow
+        blotches(g, s, rand, 12, 'rgba(74,82,72,0.10)', s * 0.04, s * 0.1); // grime
+        speckle(g, s, rand, 4200, 'rgba(70,74,72,0.16)', 1, 2);
+        speckle(g, s, rand, 2600, 'rgba(250,250,246,0.16)', 1, 2);
+      }, (lum) => 200 + lum * 55);
+    }
+    roofMats.set(key, new THREE.MeshStandardMaterial({
+      ...roofSurface,
+      color: new THREE.Color(color).multiplyScalar(1.32),
+      roughness: 1, bumpScale: 0.16, ...(side ? { side } : {}),
+    }));
+  }
+  return roofMats.get(key);
+}
+
+// Facade tile = 4 windows wide, 2 floors. ExtrudeGeometry wall UVs are in
+// metres, so repeat maps one tile per 13 m horizontally and 7.2 m
+// vertically. Brick courses are true scale (0.217 m bricks, 0.08 m courses
+// with per-brick tone variation); windows keep the established layout.
+// Four passes (colour / emissive / bump / roughness) share one seeded draw
+// so they align; bump+roughness+emissive depend only on style and are
+// shared across wall colours, and colour maps are cached per wall+style
+// (16 building material sets previously duplicated 6 unique facades).
+const FACADE_SEEDS = { brick: 11, residence: 23, panel: 37, glass: 41 };
+function drawFacade(g, s, base, style, mode) {
+  const rand = rng(FACADE_SEEDS[style] || 7);
+  const F = (color, bump, rough, emissive = '#000000') => (
+    mode === 'color' ? color : mode === 'bump' ? bump : mode === 'rough' ? rough : emissive
+  );
+  const CLEAR = 'rgba(0,0,0,0)';
+  g.fillStyle = F(base, '#828282', '#ebebeb'); g.fillRect(0, 0, s, s);
+  if (style === 'brick' || style === 'residence') {
+    g.fillStyle = F(mixHex(base, '#cfc4b2', 0.55), '#5c5c5c', '#f2f2f2');
+    g.fillRect(0, 0, s, s); // mortar bed
+    const bw = s / 60; const bh = s / 90; const gap = Math.max(1, s / 680);
+    for (let row = 0; row < 90; row += 1) {
+      const offset = (row % 2) * bw / 2;
+      for (let col = -1; col < 61; col += 1) {
+        const tone = rand(); const warm = (rand() - 0.5) * 14;
+        const f = tone < 0.06 ? 0.80 : tone > 0.94 ? 1.13 : 0.88 + tone * 0.24;
+        g.fillStyle = F(shade(base, f, warm), `rgb(${132 + tone * 22},${132 + tone * 22},${132 + tone * 22})`, '#e8e8e8');
+        g.fillRect(col * bw + offset + gap / 2, row * bh + gap / 2, bw - gap, bh - gap);
+      }
+    }
+  } else if (style === 'panel') {
+    for (let i = 0; i < 6; i += 1) {
+      for (let j = 0; j < 2; j += 1) {
+        const tone = rand();
+        g.fillStyle = F(shade(base, 0.95 + tone * 0.09), '#868686', '#d4d4d4');
+        g.fillRect(i * s / 6, j * s / 2, s / 6, s / 2);
+      }
+    }
+    g.fillStyle = F('rgba(70,74,76,0.55)', '#4a4a4a', '#e2e2e2');
+    for (let i = 0; i <= 6; i += 1) g.fillRect(i * s / 6 - 1.5, 0, 3, s);
+    g.fillRect(0, s / 2 - 1.5, s, 3);
+  } else if (style === 'glass') {
+    g.fillStyle = F(shade(base, 0.78), '#787878', '#969696');
+    g.fillRect(0, 0, s, s); // spandrel / mullion field behind the glazing
+    g.fillStyle = F('rgba(40,52,58,0.5)', '#565656', '#8c8c8c');
+    for (let i = 0; i <= 12; i += 1) g.fillRect(i * s / 12 - 1, 0, 2, s);
+    for (let j = 0; j <= 8; j += 1) g.fillRect(0, j * s / 8 - 1, s, 2);
+  }
+  // Windows + trim in the established 256-unit design space.
+  g.save(); g.scale(s / 256, s / 256);
+  if (style === 'brick' || style === 'residence') {
+    g.fillStyle = F('rgba(242,236,224,0.92)', '#b4b4b4', '#c8c8c8');
+    g.fillRect(0, 0, 256, 8); // cornice band
+    g.fillStyle = F('rgba(70,45,35,0.55)', '#6e6e6e', '#ececec');
+    g.fillRect(0, 246, 256, 10); // base band
+  }
+  // Windows are NOT drawn in the texture anymore (v0.26.0): texture windows
+  // + instanced overlay frames were two misaligned systems = windows on
+  // top of windows. The instanced overlay is the single window system.
+  for (let floor = 0; floor < 0; floor += 1) {
+    for (let i = 0; i < 4; i += 1) {
+      const x = 18 + i * 62; const y = 34 + floor * 118;
+      const seed = i * 7 + floor * 13;
+      const lit = seed % 5 < 2;
+      const tone = seed % 3;
+      if (style === 'glass') {
+        g.fillStyle = F(
+          lit ? ['#8aa2ac', '#7d94a0', '#93a8ae'][tone] : ['#39545e', '#2f4854', '#435f6a'][tone],
+          '#464646', '#3c3c3c',
+          lit ? ['#8a6a34', '#a67c3a', '#75582c'][tone] : '#10181c',
+        );
+        g.fillRect(x - 13, y - 20, 60, 96);
+        if (mode === 'color' && !lit) { // diagonal sky reflection
+          g.fillStyle = 'rgba(210,228,236,0.28)';
+          g.beginPath(); g.moveTo(x - 13, y + 40); g.lineTo(x + 20, y - 20);
+          g.lineTo(x + 36, y - 20); g.lineTo(x + 3, y + 40); g.closePath(); g.fill();
+        }
+        g.strokeStyle = F('rgba(238,242,240,0.95)', '#b8b8b8', '#a8a8a8', CLEAR);
+        g.lineWidth = 3; g.strokeRect(x - 13, y - 20, 60, 96);
+        g.beginPath(); g.moveTo(x + 17, y - 20); g.lineTo(x + 17, y + 76); g.stroke();
+        g.beginPath(); g.moveTo(x - 13, y + 28); g.lineTo(x + 47, y + 28); g.stroke();
+      } else {
+        // Recess shadow, stone surround, lintel and sill.
+        g.fillStyle = F('rgba(30,22,18,0.35)', 'rgba(70,70,70,0.7)', CLEAR, CLEAR);
+        g.fillRect(x - 1, y - 1, 40, 66);
+        g.fillStyle = F('#ece4d4', '#acacac', '#c4c4c4', CLEAR);
+        g.fillRect(x - 4, y - 4, 40, 66);
+        g.fillStyle = F('#f4ecd9', '#bcbcbc', '#bebebe', CLEAR);
+        g.fillRect(x - 7, y - 9, 46, 6);
+        g.fillStyle = F('#d9cfb6', '#b0b0b0', '#c8c8c8', CLEAR);
+        g.fillRect(x - 7, y + 62, 46, 6);
+        g.fillStyle = F('rgba(60,48,38,0.18)', CLEAR, CLEAR, CLEAR); // grime under sill
+        g.fillRect(x - 5, y + 68, 42, 9);
+        let glassFill = F(
+          lit ? ['#e3c07e', '#eec98c', '#d8b26c'][tone] : ['#2f424c', '#26363f', '#3a4f5a'][tone],
+          '#3e3e3e', '#484848',
+          lit ? ['#c99a4e', '#e0aa54', '#b8893e'][tone] : '#000000',
+        );
+        if (mode === 'color') { // vertical sky gradient on the glass
+          const grad = g.createLinearGradient(x, y, x, y + 58);
+          grad.addColorStop(0, lit ? '#f2d49a' : '#4d6672');
+          grad.addColorStop(0.45, glassFill);
+          grad.addColorStop(1, lit ? '#d9ae62' : '#22313a');
+          glassFill = grad;
+        }
+        g.fillStyle = glassFill;
+        const arched = style === 'brick' && floor === 0;
+        g.beginPath();
+        if (arched) {
+          g.moveTo(x, y + 58); g.lineTo(x, y + 14);
+          g.arc(x + 16, y + 14, 16, Math.PI, 0); g.lineTo(x + 32, y + 58);
+        } else g.rect(x, y, 32, 58);
+        g.closePath(); g.fill();
+        g.strokeStyle = F('rgba(236,228,212,0.95)', '#a8a8a8', '#b4b4b4', CLEAR);
+        g.lineWidth = 2;
+        g.beginPath(); g.moveTo(x + 16, y); g.lineTo(x + 16, y + 58); g.stroke();
+        g.beginPath(); g.moveTo(x, y + 29); g.lineTo(x + 32, y + 29); g.stroke();
+        if (seed % 4 === 1) { // venetian blinds, half drawn
+          g.strokeStyle = F('rgba(240,238,230,0.65)', '#8a8a8a', '#c0c0c0', CLEAR);
+          g.lineWidth = 1.6;
+          for (let by = y + 4; by < y + 34; by += 5) {
+            g.beginPath(); g.moveTo(x + 2, by); g.lineTo(x + 30, by); g.stroke();
           }
-        } else {
-          if (!emissive) {
-            g.fillStyle = '#ece4d4'; g.fillRect(x - 4, y - 4, 40, 66);
-            g.fillStyle = '#f4ecd9'; g.fillRect(x - 7, y - 9, 46, 6); // stone lintel
-            g.fillStyle = '#d9cfb6'; g.fillRect(x - 7, y + 62, 46, 6); // stone sill
-          }
-          g.fillStyle = emissive
-            ? (lit ? ['#c99a4e', '#e0aa54', '#b8893e'][shade] : '#000000')
-            : (lit ? ['#e3c07e', '#eec98c', '#d8b26c'][shade] : ['#2f424c', '#26363f', '#3a4f5a'][shade]);
-          const arched = style === 'brick' && floor === 0;
-          g.beginPath();
-          if (arched) { g.moveTo(x, y + 58); g.lineTo(x, y + 14); g.arc(x + 16, y + 14, 16, Math.PI, 0); g.lineTo(x + 32, y + 58); }
-          else g.rect(x, y, 32, 58);
-          g.closePath(); g.fill();
-          if (!emissive) {
-            g.strokeStyle = 'rgba(236,228,212,0.95)'; g.lineWidth = 2;
-            g.beginPath(); g.moveTo(x + 16, y); g.lineTo(x + 16, y + 58); g.stroke();
-            g.beginPath(); g.moveTo(x, y + 29); g.lineTo(x + 32, y + 29); g.stroke();
-            if (seed % 4 === 1) { // venetian blinds, half drawn
-              g.strokeStyle = 'rgba(240,238,230,0.65)'; g.lineWidth = 1.6;
-              for (let by = y + 4; by < y + 34; by += 5) {
-                g.beginPath(); g.moveTo(x + 2, by); g.lineTo(x + 30, by); g.stroke();
-              }
-            } else if (seed % 4 === 3) { // curtain on one side
-              g.fillStyle = 'rgba(238,230,214,0.8)'; g.fillRect(x + 2, y + 2, 11, 54);
-            }
-            if (style === 'residence') { g.fillStyle = '#f2efe6'; g.fillRect(x - 10, y, 6, 58); g.fillRect(x + 36, y, 6, 58); }
-          }
+        } else if (seed % 4 === 3) { // curtain on one side
+          g.fillStyle = F('rgba(238,230,214,0.8)', '#909090', '#c8c8c8', CLEAR);
+          g.fillRect(x + 2, y + 2, 11, 54);
+        }
+        if (style === 'residence') {
+          g.fillStyle = F('#f2efe6', '#a4a4a4', '#c0c0c0', CLEAR);
+          g.fillRect(x - 10, y, 6, 58); g.fillRect(x + 36, y, 6, 58);
         }
       }
     }
-  };
-  const scaled = (emissive) => (g, s) => { g.save(); g.scale(s / 256, s / 256); draw(emissive)(g, 256); g.restore(); };
-  const map = canvasTexture(512, scaled(false), 1 / 13, 1 / 7.2);
-  const emissiveMap = canvasTexture(512, scaled(true), 1 / 13, 1 / 7.2);
-  return { map, emissiveMap };
+  }
+  g.restore();
+  // Weathering grain over everything (same seeded sequence in every pass).
+  speckle(g, s, rand, 1800,
+    F('rgba(40,32,26,0.10)', 'rgba(104,104,104,0.35)', 'rgba(246,246,246,0.30)', CLEAR),
+    1, 2.4);
+  blotches(g, s, rand, 10,
+    F('rgba(52,44,36,0.07)', 'rgba(116,116,116,0.25)', 'rgba(240,240,240,0.25)', CLEAR),
+    s * 0.04, s * 0.1);
+}
+const facadeColorMaps = new Map();
+const facadeAuxMaps = new Map();
+function facadeMaps(base, style) {
+  const colorKey = `${base}|${style}`;
+  if (!facadeColorMaps.has(colorKey)) {
+    const canvas = makeCanvas(1024);
+    drawFacade(canvas.getContext('2d'), 1024, base, style, 'color');
+    facadeColorMaps.set(colorKey, texFrom(canvas, 1 / 13, 1 / 7.2));
+  }
+  if (!facadeAuxMaps.has(style)) {
+    const pass = (size, mode, srgb) => {
+      const canvas = makeCanvas(size);
+      drawFacade(canvas.getContext('2d'), size, base, style, mode);
+      return texFrom(canvas, 1 / 13, 1 / 7.2, srgb);
+    };
+    facadeAuxMaps.set(style, {
+      emissiveMap: pass(256, 'emissive', true),
+      bumpMap: pass(512, 'bump', false),
+      roughnessMap: pass(256, 'rough', false),
+    });
+  }
+  return { map: facadeColorMaps.get(colorKey), ...facadeAuxMaps.get(style) };
 }
 const wallMats = new Map();
-function buildingMats(cat, name = '') {
+function buildingMats(building) {
+  const { cat, name } = building;
   const glass = name.includes('Best Hall') || name.includes('Bock Center') || name.includes('Steel Dynamics Inc. Center');
-  const roofOverride = ROOF_OVERRIDES.find(([n]) => name.includes(n));
+  const roofOverride = roofOverrideFor(building);
   const key = `${cat}|${glass ? 'glass' : ''}|${roofOverride ? roofOverride[1] : ''}`;
   if (!wallMats.has(key)) {
     const p = PALETTES[cat] || PALETTES[''];
-    const { map, emissiveMap } = facadeMaps(p.wall, glass ? 'glass' : p.style);
+    const maps = facadeMaps(p.wall, glass ? 'glass' : p.style);
     wallMats.set(key, [
-      mat(roofOverride ? roofOverride[1] : p.roof, { roughness: 0.95 }),
+      roofMat(roofOverride ? roofOverride[1] : p.roof),
       new THREE.MeshStandardMaterial({
-        map, emissiveMap, emissive: new THREE.Color('#ffb45e'), emissiveIntensity: 0.5, roughness: 0.9,
+        ...maps,
+        emissive: new THREE.Color('#ffb45e'), emissiveIntensity: 0.5,
+        roughness: 1, bumpScale: 0.05,
       }),
     ]);
   }
@@ -445,7 +798,7 @@ function shapeFromPoly(poly, holes = []) {
 
 // Hip-style pitched roof following the footprint: triangulated cap whose
 // vertices rise with distance from the eaves.
-function pitchedRoof(building, height, color, baseY = 0) {
+function pitchedRoof(building, height, color, baseY = 0, mode = 'hip') {
   const shape = shapeFromPoly(building.poly, building.holes);
   const geo = new THREE.ShapeGeometry(shape, 2);
   geo.rotateX(-Math.PI / 2);
@@ -454,8 +807,18 @@ function pitchedRoof(building, height, color, baseY = 0) {
   for (let i = 0, j = building.poly.length - 1; i < building.poly.length; j = i, i += 1) {
     edges.push([building.poly[j], building.poly[i]]);
   }
+  const [gMinX, gMaxX, gMinZ, gMaxZ] = polyBBox(building.poly);
+  const gableAlongX = (gMaxX - gMinX) >= (gMaxZ - gMinZ);
+  const gableHalf = (gableAlongX ? gMaxZ - gMinZ : gMaxX - gMinX) / 2;
+  const gableCentre = gableAlongX ? (gMinZ + gMaxZ) / 2 : (gMinX + gMaxX) / 2;
   for (let v = 0; v < pos.count; v += 1) {
     const x = pos.getX(v); const z = pos.getZ(v);
+    if (mode === 'gable') {
+      // Rise by distance to the long axis only: a true gable ridge.
+      const dAxis = Math.abs((gableAlongX ? z : x) - gableCentre);
+      pos.setY(v, baseY + height + Math.min(Math.max(0, gableHalf - dAxis) * 0.52, 4.6));
+      continue;
+    }
     let dMin = Infinity;
     for (const [[ax, az], [bx, bz]] of edges) {
       const dx = bx - ax; const dz = bz - az;
@@ -467,7 +830,7 @@ function pitchedRoof(building, height, color, baseY = 0) {
     pos.setY(v, baseY + height + Math.min(dMin * 0.52, 4.6));
   }
   geo.computeVertexNormals();
-  const roof = new THREE.Mesh(geo, mat(color, { roughness: 0.92, side: THREE.DoubleSide }));
+  const roof = new THREE.Mesh(geo, roofMat(color, THREE.DoubleSide));
   roof.castShadow = true; roof.receiveShadow = true;
   roof.userData.noDrape = true;
   tag(roof, 'roofPitched');
@@ -480,7 +843,7 @@ function addFootprintBuilding(scene, building, collisions) {
   const shape = shapeFromPoly(building.poly, building.holes);
   const geo = new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false });
   geo.rotateX(-Math.PI / 2);
-  const mesh = new THREE.Mesh(geo, buildingMats(building.cat, building.name));
+  const mesh = new THREE.Mesh(geo, buildingMats(building));
   mesh.position.y = baseY;
   mesh.userData.noDrape = true;
   mesh.userData.baseY = baseY;
@@ -505,17 +868,21 @@ function addFootprintBuilding(scene, building, collisions) {
   skirt.receiveShadow = true;
   scene.add(skirt);
   const p = PALETTES[building.cat] || PALETTES[''];
-  const roofOverride = ROOF_OVERRIDES.find(([n]) => building.name.includes(n));
+  const roofOverride = roofOverrideFor(building);
   const roofColor = roofOverride ? roofOverride[1] : p.roof;
-  const pitched = roofOverride ? roofOverride[2] === 'pitched' : PITCHED.has(building.cat);
+  // Unnamed small footprints are houses: pitched, not flat grey slabs.
+  const pitched = roofOverride
+    ? roofOverride[2] === 'pitched' || roofOverride[2] === 'gable'
+    : PITCHED.has(building.cat) || (!building.cat && polyArea(building.poly) < 350);
   if (pitched) {
-    scene.add(pitchedRoof(building, height, roofColor, baseY));
+    scene.add(pitchedRoof(building, height, roofColor, baseY,
+      roofOverride && roofOverride[2] === 'gable' ? 'gable' : 'hip'));
     addRoofDetails(scene, building, height, roofColor, baseY);
   } else {
     // Flat roof: snow-dusted cap, parapet lip and rooftop plant boxes.
     const capGeo = new THREE.ShapeGeometry(shape);
     capGeo.rotateX(-Math.PI / 2);
-    const cap = new THREE.Mesh(capGeo, mat(roofColor, { roughness: 1 }));
+    const cap = new THREE.Mesh(capGeo, roofMat(roofColor));
     cap.position.y = baseY + height + 0.07;
     cap.userData.noDrape = true;
     tag(cap, 'flatRoofCap');
@@ -544,7 +911,12 @@ function addFootprintBuilding(scene, building, collisions) {
 function addEntrance(scene, place) {
   let best = null;
   for (const b of BUILDINGS) {
-    if (!b.name || !place.name.includes(b.name.split('/')[0].trim().slice(0, 12))) continue;
+    // Exact footprint name only (plus the slash-short form): the old
+    // 12-char substring test matched University Center Apartments for the
+    // James University Center entrance.
+    if (!b.name || !(b.name === place.name
+      || place.name.startsWith(`${b.name.split('/')[0].trim()}/`)
+      || b.name.startsWith(`${place.name.split('/')[0].trim()}/`))) continue;
     for (let i = 0, j = b.poly.length - 1; i < b.poly.length; j = i, i += 1) {
       const [ax, az] = b.poly[j]; const [bx, bz] = b.poly[i];
       const mx = (ax + bx) / 2; const mz = (az + bz) / 2;
@@ -595,6 +967,7 @@ function addEntrance(scene, place) {
   group.userData.noDrape = true;
   scene.add(group);
   ENTRANCES.push({ x: best.mx, z: best.mz, outX: out.x, outZ: out.z, baseY: group.position.y });
+  if (PLACEMENT) PLACEMENT.entrances.push(place.name);
 }
 
 // ---------- roads ----------
@@ -632,9 +1005,6 @@ function ribbonGeometry(rawPoints, width, offset = 0) {
   geo.computeVertexNormals();
   return geo;
 }
-const asphaltMat = () => new THREE.MeshStandardMaterial({ map: asphaltTexture(), roughness: 0.97, side: THREE.DoubleSide });
-const concreteMat = () => new THREE.MeshStandardMaterial({ map: concreteTexture(), roughness: 0.95, side: THREE.DoubleSide });
-
 function addRoads(scene) {
   const asphalt = asphaltMat();
   const concrete = concreteMat();
@@ -684,9 +1054,20 @@ function addRoads(scene) {
   tag(dashes, 'roadDashes');
   scene.add(dashes);
 
-  // Zebra crosswalks where footways cross real streets.
+  // Zebra crosswalks where footways cross real streets. OSM footways
+  // usually terminate at the kerb instead of crossing the centreline, so
+  // interior segment crossings alone found exactly one zebra campus-wide;
+  // kerb endpoints near a street (approaching it roughly perpendicular)
+  // count too, projected onto the street centreline.
   const crossings = [];
-  const streets = CAMPUS_ROADS.filter((r) => ['primary', 'residential', 'tertiary'].includes(r.cls));
+  const streets = CAMPUS_ROADS.filter(
+    (r) => ['primary', 'residential', 'tertiary', 'unclassified'].includes(r.cls),
+  );
+  const addCrossing = (x, z, angle, width) => {
+    if (!crossings.some(([px, pz]) => Math.hypot(px - x, pz - z) < 16)) {
+      crossings.push([x, z, angle, width]);
+    }
+  };
   for (const path of CAMPUS_ROADS.filter((r) => r.cls === 'footway')) {
     for (let i = 1; i < path.points.length; i += 1) {
       const [ax, az] = path.points[i - 1]; const [bx, bz] = path.points[i];
@@ -698,15 +1079,40 @@ function addRoads(scene) {
           const t = ((cx - ax) * (dz - cz) - (cz - az) * (dx - cx)) / den;
           const u = ((cx - ax) * (bz - az) - (cz - az) * (bx - ax)) / den;
           if (t > 0 && t < 1 && u > 0 && u < 1) {
-            const x = ax + t * (bx - ax); const z = az + t * (bz - az);
-            if (!crossings.some(([px, pz]) => Math.hypot(px - x, pz - z) < 16)) {
-              crossings.push([x, z, Math.atan2(dx - cx, dz - cz), street.width]);
-            }
+            addCrossing(ax + t * (bx - ax), az + t * (bz - az),
+              Math.atan2(dx - cx, dz - cz), street.width);
           }
         }
       }
     }
   }
+  for (const path of CAMPUS_ROADS.filter((r) => r.cls === 'footway')) {
+    for (const end of [0, 1]) {
+      const pts = path.points;
+      const [ex, ez] = end ? pts[pts.length - 1] : pts[0];
+      const [nx, nz] = end ? pts[pts.length - 2] : pts[1];
+      const fdx = ex - nx; const fdz = ez - nz;
+      const fl = Math.hypot(fdx, fdz) || 1;
+      let best = null;
+      for (const street of streets) {
+        for (let j = 1; j < street.points.length; j += 1) {
+          const [cx, cz] = street.points[j - 1]; const [dx, dz] = street.points[j];
+          const sx = dx - cx; const sz = dz - cz;
+          const sl = Math.hypot(sx, sz) || 1;
+          let t = ((ex - cx) * sx + (ez - cz) * sz) / (sl * sl);
+          t = Math.max(0, Math.min(1, t));
+          const px = cx + sx * t; const pz = cz + sz * t;
+          const d = Math.hypot(ex - px, ez - pz);
+          const dot = Math.abs((fdx / fl) * (sx / sl) + (fdz / fl) * (sz / sl));
+          if (d < street.width / 2 + 6 && dot < 0.75 && (!best || d < best.d)) {
+            best = { d, px, pz, angle: Math.atan2(sx, sz), width: street.width };
+          }
+        }
+      }
+      if (best) addCrossing(best.px, best.pz, best.angle, best.width);
+    }
+  }
+  if (PLACEMENT) PLACEMENT.crosswalks = crossings.map(([x, z]) => [x, z]);
   const stripeGeo = new THREE.PlaneGeometry(0.85, 3.4);
   stripeGeo.rotateX(-Math.PI / 2);
   const stripeCount = crossings.reduce((n, [, , , width]) => n + Math.floor(width / 1.7), 0);
@@ -761,16 +1167,21 @@ function addRoads(scene) {
 }
 
 // Street-name signs at named-road midpoints and named intersections.
-function streetSignTexture(name) {
+function streetSignTexture(name, bg = '#14532d') {
   const c = document.createElement('canvas');
-  c.width = 512; c.height = 96;
+  c.width = 768; c.height = 96;
   const g = c.getContext('2d');
-  g.fillStyle = '#14532d'; g.fillRect(0, 0, 512, 96);
-  g.strokeStyle = '#f4f6f2'; g.lineWidth = 5; g.strokeRect(6, 6, 500, 84);
+  g.fillStyle = bg; g.fillRect(0, 0, 768, 96);
+  g.strokeStyle = '#f4f6f2'; g.lineWidth = 5; g.strokeRect(6, 6, 756, 84);
   g.fillStyle = '#ffffff';
-  g.font = '700 44px Arial';
+  let fontSize = 46;
+  g.font = `700 ${fontSize}px Arial`;
+  while (g.measureText(name.toUpperCase()).width > 716 && fontSize > 24) {
+    fontSize -= 2;
+    g.font = `700 ${fontSize}px Arial`;
+  }
   g.textAlign = 'center'; g.textBaseline = 'middle';
-  g.fillText(name.toUpperCase(), 256, 50, 478);
+  g.fillText(name.toUpperCase(), 384, 50);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 16;
@@ -783,7 +1194,12 @@ function addStreetSigns(scene) {
     if (!byName.has(road.name)) byName.set(road.name, []);
     byName.get(road.name).push(road);
   }
+  const placed = [];
+  // Every pole must pass the same guard: never on a carriageway/path and
+  // never inside a building (the old hardcoded Thunder Avenue pole stood
+  // 2.72 m inside the road edge with a collider in the carriageway).
   const signAt = (name, x, z, angle) => {
+    if (inAnyBuilding(x, z) || roadEdgeDistance(x, z) < 0.2) return false;
     const group = new THREE.Group();
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 3.4, 7), mat('#5c666b', { metalness: 0.5, roughness: 0.5 }));
     pole.position.y = 1.7;
@@ -801,61 +1217,180 @@ function addStreetSigns(scene) {
     tag(group, 'streetSign');
     scene.add(group);
     addCollider(x, z, 0.32);
+    placed.push([name, x, z]);
     if (PLACEMENT) PLACEMENT.signs.push([name, x, z]);
+    return true;
+  };
+  // Point at arc-length fraction f along a way, with its heading/width.
+  const arcPoint = (road, f) => {
+    let total = 0;
+    for (let i = 1; i < road.points.length; i += 1) {
+      total += Math.hypot(road.points[i][0] - road.points[i - 1][0],
+        road.points[i][1] - road.points[i - 1][1]);
+    }
+    let target = total * f;
+    for (let i = 1; i < road.points.length; i += 1) {
+      const [ax, az] = road.points[i - 1]; const [bx, bz] = road.points[i];
+      const len = Math.hypot(bx - ax, bz - az);
+      if (target <= len || i === road.points.length - 1) {
+        const t = len ? Math.min(1, target / len) : 0;
+        return {
+          x: ax + (bx - ax) * t, z: az + (bz - az) * t,
+          angle: Math.atan2(bx - ax, bz - az), width: road.width, total,
+        };
+      }
+      target -= len;
+    }
+    return null;
+  };
+  const tryOffsetSign = (name, pt) => {
+    for (const side of [1, -1]) {
+      const ox = Math.cos(pt.angle) * (pt.width / 2 + 1.6) * side;
+      const oz = -Math.sin(pt.angle) * (pt.width / 2 + 1.6) * side;
+      if (signAt(name, pt.x + ox, pt.z + oz, pt.angle + Math.PI / 2)) return true;
+    }
+    return false;
   };
   for (const [name, roads] of byName) {
-    // Longest segment's midpoint, offset to the roadside.
-    let best = null;
-    for (const road of roads) {
-      for (let i = 1; i < road.points.length; i += 1) {
-        const [ax, az] = road.points[i - 1]; const [bx, bz] = road.points[i];
-        const len = Math.hypot(bx - ax, bz - az);
-        if (!best || len > best.len) best = { len, ax, az, bx, bz, width: road.width };
+    // Longest way's arc-length midpoint (the old longest-SEGMENT rule
+    // starved curved streets: Elliot Drive's longest segment is 13 m).
+    const ranked = roads
+      .map((road) => ({ road, mid: arcPoint(road, 0.5) }))
+      .filter((entry) => entry.mid)
+      .sort((a, b) => b.mid.total - a.mid.total);
+    if (!ranked.length) continue;
+    tryOffsetSign(name, ranked[0].mid);
+    // Repeat signs on long roads (one per ~300 m of the longest way).
+    const longest = ranked[0];
+    if (longest.mid.total > 420) {
+      for (const f of [0.16, 0.84]) {
+        const pt = arcPoint(longest.road, f);
+        if (pt && !placed.some(([n, x, z]) => n === name
+          && Math.hypot(x - pt.x, z - pt.z) < 150)) tryOffsetSign(name, pt);
       }
     }
-    if (!best || best.len < 18) continue;
-    const mx = (best.ax + best.bx) / 2; const mz = (best.az + best.bz) / 2;
-    const angle = Math.atan2(best.bx - best.ax, best.bz - best.az);
-    for (const side of [1, -1]) {
-      const ox = Math.cos(angle) * (best.width / 2 + 1.6) * side;
-      const oz = -Math.sin(angle) * (best.width / 2 + 1.6) * side;
-      const sx = mx + ox; const sz = mz + oz;
-      if (inAnyBuilding(sx, sz) || roadEdgeDistance(sx, sz) < 0.2) continue;
-      signAt(name, sx, sz, angle + Math.PI / 2);
-      break;
+  }
+  // Campus-core intersection signs at checked, guarded positions.
+  const coreSigns = [
+    ['Thunder Drive', 170, -61, Math.PI / 2], // by the University Center
+    ['Thunder Drive', -147, -62, Math.PI / 2], // Summit x Thunder
+    ['University Avenue', 398, -240, 0], // avenue south end / roundabout
+    ['College Street', 396, -62, 0], // College x Thunder/Park
+    ['Oakwood Street', 290, -64, 0], // Oakwood x Thunder
+    ['Moss Street', -148, -198, Math.PI / 2], // Moss x Summit
+    ['Summit Street', -148, -300, 0], // Saginaw x Summit
+  ];
+  for (const [name, x, z, angle] of coreSigns) {
+    if (!placed.some(([n, px, pz]) => n === name && Math.hypot(px - x, pz - z) < 40)) {
+      signAt(name, x, z, angle);
     }
   }
-  // Campus drive the map data leaves unnamed, known from its addresses.
-  const uc = CAMPUS_LOCATIONS.find((p) => p.name.includes('James University Center'));
-  if (uc) signAt('Thunder Avenue', uc.x + 42, uc.z + 52, Math.PI / 2);
+}
+
+// Ground-level lot-number signs at each official lot's road-facing edge:
+// navy board on a short pole, placed on the parking polygon near the
+// nearest street, clear of carriageways, buildings and parked cars.
+function addLotSigns(scene) {
+  const streets = CAMPUS_ROADS.filter(
+    (r) => ['primary', 'residential', 'tertiary', 'unclassified'].includes(r.cls),
+  );
+  const streetDistance = (x, z) => {
+    let best = Infinity;
+    for (const street of streets) {
+      for (let j = 1; j < street.points.length; j += 1) {
+        const [cx, cz] = street.points[j - 1]; const [dx, dz] = street.points[j];
+        const sx = dx - cx; const sz = dz - cz;
+        let t = ((x - cx) * sx + (z - cz) * sz) / ((sx * sx + sz * sz) || 1);
+        t = Math.max(0, Math.min(1, t));
+        best = Math.min(best, Math.hypot(x - (cx + sx * t), z - (cz + sz * t)));
+      }
+    }
+    return best;
+  };
+  for (const lot of PARKING_AREAS) {
+    const poly = CAMPUS_LAND.find((l) => l.kind === 'parking' && pointInPoly(lot.x, lot.z, l.poly));
+    if (!poly) continue;
+    const cx = poly.poly.reduce((n, q) => n + q[0], 0) / poly.poly.length;
+    const cz = poly.poly.reduce((n, q) => n + q[1], 0) / poly.poly.length;
+    let best = null;
+    poly.poly.forEach(([vx, vz], i) => {
+      const [wx, wz] = poly.poly[(i + 1) % poly.poly.length];
+      for (const t of [0, 0.25, 0.5, 0.75]) {
+        const ex = vx + (wx - vx) * t; const ez = vz + (wz - vz) * t;
+        for (const inset of [1.5, 3, 5]) {
+          const dx = cx - ex; const dz = cz - ez;
+          const dl = Math.hypot(dx, dz) || 1;
+          const x = ex + (dx / dl) * inset; const z = ez + (dz / dl) * inset;
+          if (!pointInPoly(x, z, poly.poly) || inAnyBuilding(x, z)) continue;
+          if (roadEdgeDistance(x, z) < 0.4) continue;
+          if ((PLACEMENT ? PLACEMENT.cars : []).some(
+            ([qx, qz]) => Math.hypot(qx - x, qz - z) < 2.4,
+          )) continue;
+          const score = streetDistance(x, z) + Math.hypot(x - lot.x, z - lot.z) * 0.5;
+          if (!best || score < best.score) best = { x, z, score };
+        }
+      }
+    });
+    if (!best) continue;
+    const group = new THREE.Group();
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 1.7, 7),
+      mat('#5c666b', { metalness: 0.5, roughness: 0.5 }));
+    pole.position.y = 0.85;
+    group.add(pole);
+    const tex = streetSignTexture(lot.name, '#16294d');
+    const boardMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.6, side: THREE.DoubleSide });
+    const board = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.52, 0.06),
+      [mat('#16294d'), mat('#16294d'), mat('#16294d'), mat('#16294d'), boardMat, boardMat]);
+    board.position.y = 1.62;
+    board.castShadow = true;
+    group.add(board);
+    group.position.set(best.x, heightAt(best.x, best.z) - 0.05, best.z);
+    group.rotation.y = Math.atan2(lot.x - best.x, lot.z - best.z);
+    group.userData.noDrape = true;
+    tag(group, 'lotSign');
+    scene.add(group);
+    addCollider(best.x, best.z, 0.3);
+    if (PLACEMENT) PLACEMENT.lotSigns.push([lot.name, best.x, best.z]);
+  }
 }
 
 // ---------- land, cars, trees, lamps ----------
 // Every non-road/parking/path land surface is grass green (varied winter
 // greens); water stays ice blue, bunkers stay sand, parking asphalt grey.
-const LAND_STYLE = {
-  golf: ['#5d7d4a', 0.012], forest: ['#4e6e42', 0.014], fairway: ['#6b8f52', 0.02],
-  green: ['#7fa35c', 0.026], tee: ['#74975a', 0.024], pitch: ['#5f8f4e', 0.022],
-  stadium: ['#5f8f4e', 0.024], parking: [null, 0.03], water: ['#a8c8dc', 0.018], bunker: ['#c9b183', 0.028],
+// Nominals pre-compensated for grassMat's tint (x2.1 over the pale map):
+// rendered order forest < golf rough < fairway < tee < green, pitch and
+// stadium turf at true blue-green turf hue. Bunkers winter sand, ponds
+// frozen matte pale blue.
+export const LAND_STYLE = {
+  golf: ['#71966d', 0.012], forest: ['#618761', 0.014], fairway: ['#81a47a', 0.02],
+  green: ['#8db587', 0.026], tee: ['#86ac81', 0.024], pitch: ['#62a474', 0.022],
+  stadium: ['#4e9672', 0.024], parking: [null, 0.03], water: ['#b7d2e6', 0.018], bunker: ['#e2d0a4', 0.028],
 };
 function addLand(scene) {
-  const asphalt = asphaltMat();
+  const asphalt = parkingMat();
   const grassMats = new Map();
   const order = ['golf', 'forest', 'fairway', 'tee', 'green', 'pitch', 'stadium', 'bunker', 'water', 'parking'];
+  const weaver = CAMPUS_LOCATIONS.find((place) => place.name.includes('Weaver Soccer'));
   for (const kind of order) {
     for (const land of CAMPUS_LAND.filter((l) => l.kind === kind)) {
+      const [bMinX, bMaxX, bMinZ, bMaxZ] = polyBBox(land.poly);
+      // The six Ryan tennis courts are pitch polygons; the court/surround
+      // treatment in addMapFeatures draws them, so no green slab underneath.
+      if (kind === 'pitch' && bMaxX - bMinX < 20 && bMaxZ - bMinZ < 30) continue;
       const maxEdge = { golf: 16, forest: 16, fairway: 12 }[kind] || 8;
       const geo = drapedPolygonGeometry(land.poly, land.holes, LAND_STYLE[kind][1], maxEdge);
       let material;
       if (kind === 'parking') material = asphalt;
-      else if (kind === 'water') material = mat('#a8c8dc', { roughness: 0.16, metalness: 0.1, side: THREE.DoubleSide });
-      else if (kind === 'bunker') material = mat('#c9b183', { roughness: 1, side: THREE.DoubleSide });
+      else if (kind === 'water') {
+        // The long narrow NW polygon is a wetland/creek strip, not a pond:
+        // brown-green and matte; real ponds are frozen pale blue, matte.
+        const wetland = Math.max(bMaxX - bMinX, bMaxZ - bMinZ) > 70;
+        material = wetland
+          ? mat('#6b7350', { roughness: 1, side: THREE.DoubleSide })
+          : mat('#b7d2e6', { roughness: 0.28, metalness: 0.02, side: THREE.DoubleSide });
+      } else if (kind === 'bunker') material = mat('#e2d0a4', { roughness: 1, side: THREE.DoubleSide });
       else {
-        if (!grassMats.has(kind)) {
-          grassMats.set(kind, new THREE.MeshStandardMaterial({
-            map: grassTexture(LAND_STYLE[kind][0]), roughness: 1, side: THREE.DoubleSide,
-          }));
-        }
+        if (!grassMats.has(kind)) grassMats.set(kind, grassMat(LAND_STYLE[kind][0]));
         material = grassMats.get(kind);
       }
       const mesh = new THREE.Mesh(geo, material);
@@ -863,25 +1398,45 @@ function addLand(scene) {
       tag(mesh, `land-${kind}`);
       mesh.receiveShadow = true;
       scene.add(mesh);
-      if (kind === 'pitch') addPitchMarkings(scene, land.poly);
+      // Soccer markings only on the soccer pitch (Weaver). The stadium,
+      // Jannen baseball, Parkview softball and Thunder Dome practice
+      // fields are pitch polygons too and must not get soccer lines/goals.
+      if (kind === 'pitch' && weaver && pointInPoly(weaver.x, weaver.z, land.poly)) {
+        addPitchMarkings(scene, land.poly);
+        if (PLACEMENT) PLACEMENT.pitchMarkings.push([weaver.x, weaver.z]);
+      }
     }
   }
 }
 function addPitchMarkings(scene, poly) {
-  const [minX, maxX, minZ, maxZ] = polyBBox(poly);
-  const w = maxX - minX; const d = maxZ - minZ;
-  if (w < 26 || d < 18) return;
-  const cx = (minX + maxX) / 2; const cz = (minZ + maxZ) / 2;
-  const lineMat = mat('#eef0e2', { side: THREE.DoubleSide });
-  const line = (x, z, lw, ld) => {
-    addDrapedPlane(scene, lw, ld, x, z, lineMat, 0.06, 0, 'pitchLine');
+  // Oriented to the polygon's long axis (Weaver's pitch is tilted ~2 deg),
+  // never to the axis-aligned bbox, which spilled lines off rotated fields.
+  const verts = poly.filter((pt, i) => i === 0
+    || Math.hypot(pt[0] - poly[0][0], pt[1] - poly[0][1]) > 0.01);
+  const cx = verts.reduce((n, q) => n + q[0], 0) / verts.length;
+  const cz = verts.reduce((n, q) => n + q[1], 0) / verts.length;
+  let ux = 0; let uz = 1; let bestEdge = 0;
+  for (let i = 0; i < verts.length; i += 1) {
+    const [ax, az] = verts[i]; const [bx, bz] = verts[(i + 1) % verts.length];
+    const len = Math.hypot(bx - ax, bz - az);
+    if (len > bestEdge) { bestEdge = len; ux = (bx - ax) / len; uz = (bz - az) / len; }
+  }
+  const vx = -uz; const vz = ux; // across-field axis
+  const projU = verts.map(([x, z]) => (x - cx) * ux + (z - cz) * uz);
+  const projV = verts.map(([x, z]) => (x - cx) * vx + (z - cz) * vz);
+  const halfL = (Math.max(...projU) - Math.min(...projU)) / 2 - 2.5;
+  const halfW = (Math.max(...projV) - Math.min(...projV)) / 2 - 2.5;
+  if (halfL < 13 || halfW < 9) return;
+  const at = (a, b) => [cx + ux * a + vx * b, cz + uz * a + vz * b];
+  const line = (a1, b1, a2, b2) => {
+    const [x1, z1] = at(a1, b1); const [x2, z2] = at(a2, b2);
+    dSegment(scene, 'pitchLines', x1, z1, x2, z2, 0.3, 0.05, '#eef0e2', 'paint', 0.06);
   };
-  const inset = 2.5;
-  line(cx, minZ + inset, w - inset * 2, 0.3);
-  line(cx, maxZ - inset, w - inset * 2, 0.3);
-  line(minX + inset, cz, 0.3, d - inset * 2);
-  line(maxX - inset, cz, 0.3, d - inset * 2);
-  if (w >= d) line(cx, cz, 0.3, d - inset * 2); else line(cx, cz, w - inset * 2, 0.3);
+  line(-halfL, -halfW, halfL, -halfW);
+  line(-halfL, halfW, halfL, halfW);
+  line(-halfL, -halfW, -halfL, halfW);
+  line(halfL, -halfW, halfL, halfW);
+  line(0, -halfW, 0, halfW);
   const circleGeo = new THREE.RingGeometry(6.4, 6.7, 40);
   circleGeo.rotateX(-Math.PI / 2);
   {
@@ -892,30 +1447,21 @@ function addPitchMarkings(scene, poly) {
     circleGeo.computeVertexNormals();
   }
   const circle = new THREE.Mesh(circleGeo,
-    new THREE.MeshBasicMaterial({ color: '#eef0e2', side: THREE.DoubleSide }));
+    mat('#eef0e2', { side: THREE.DoubleSide, roughness: 0.95 }));
   circle.position.set(cx, 0, cz);
   circle.userData.noDrape = true;
   tag(circle, 'pitchLine');
   scene.add(circle);
-  // Penalty boxes, spots and corner ticks (instanced, draped per segment).
-  const boxW = Math.min(26, (w >= d ? d : w) - 7);
+  const boxW = Math.min(26, halfW * 2 - 7);
   for (const side of [-1, 1]) {
-    if (w >= d) {
-      const gx = cx + side * (w / 2 - inset); const bx = gx - side * 11;
-      dSegment(scene, 'pitchDetailLines', bx, cz - boxW / 2, bx, cz + boxW / 2, 0.28, 0.05, '#eef0e2', 'paint', 0.07);
-      dSegment(scene, 'pitchDetailLines', bx, cz - boxW / 2, gx, cz - boxW / 2, 0.28, 0.05, '#eef0e2', 'paint', 0.07);
-      dSegment(scene, 'pitchDetailLines', bx, cz + boxW / 2, gx, cz + boxW / 2, 0.28, 0.05, '#eef0e2', 'paint', 0.07);
-      dGroundBox(scene, 'pitchDetailLines', gx - side * 7.5, cz, 0.55, 0.05, 0.55, 0, '#eef0e2', 'paint', 0.07);
-    } else {
-      const gz = cz + side * (d / 2 - inset); const bz = gz - side * 11;
-      dSegment(scene, 'pitchDetailLines', cx - boxW / 2, bz, cx + boxW / 2, bz, 0.28, 0.05, '#eef0e2', 'paint', 0.07);
-      dSegment(scene, 'pitchDetailLines', cx - boxW / 2, bz, cx - boxW / 2, gz, 0.28, 0.05, '#eef0e2', 'paint', 0.07);
-      dSegment(scene, 'pitchDetailLines', cx + boxW / 2, bz, cx + boxW / 2, gz, 0.28, 0.05, '#eef0e2', 'paint', 0.07);
-      dGroundBox(scene, 'pitchDetailLines', cx, gz - side * 7.5, 0.55, 0.05, 0.55, 0, '#eef0e2', 'paint', 0.07);
-    }
+    const gx = side * halfL; const bx = gx - side * 11;
+    line(bx, -boxW / 2, bx, boxW / 2);
+    line(bx, -boxW / 2, gx, -boxW / 2);
+    line(bx, boxW / 2, gx, boxW / 2);
+    const [spotX, spotZ] = at(gx - side * 7.5, 0);
+    dGroundBox(scene, 'pitchDetailLines', spotX, spotZ, 0.55, 0.05, 0.55, 0, '#eef0e2', 'paint', 0.07);
   }
   dGroundBox(scene, 'pitchDetailLines', cx, cz, 0.55, 0.05, 0.55, 0, '#eef0e2', 'paint', 0.07);
-  // Simple white goals at each end of the long axis.
   const goalMat = mat('#f2f3ee');
   for (const side of [-1, 1]) {
     const goal = new THREE.Group();
@@ -928,9 +1474,9 @@ function addPitchMarkings(scene, poly) {
     bar.rotation.z = Math.PI / 2;
     bar.position.y = 2.4;
     goal.add(bar);
-    if (w >= d) { goal.position.set(cx + side * (w / 2 - inset - 1), 0, cz); goal.rotation.y = Math.PI / 2; }
-    else goal.position.set(cx, 0, cz + side * (d / 2 - inset - 1));
-    goal.position.y = heightAt(goal.position.x, goal.position.z) - 0.05;
+    const [gx, gz] = at(side * (halfL - 1), 0);
+    goal.position.set(gx, heightAt(gx, gz) - 0.05, gz);
+    goal.rotation.y = Math.atan2(-vz, vx); // local X across the field
     goal.userData.noDrape = true;
     tag(goal, 'goal');
     scene.add(goal);
@@ -952,12 +1498,12 @@ function addPitchMarkings(scene, poly) {
 // Profile points are [z, y] from rear (-z) to front (+z), ground at y=0.
 const CAR_MODELS = [
   { name: 'hypercar', weight: 2, width: 2.05, wheelR: 0.37, wheelbase: 1.62,
-    palette: ['#d90429', '#ff7b00', '#7209b7', '#00b4d8'],
+    palette: ['#b3232a', '#d97a36', '#6a4c93', '#3a8ea5'],
     body: [[-2.4, 0.28], [-2.42, 0.78], [-1.7, 0.92], [-0.7, 1.12], [0.55, 1.08], [1.55, 0.72], [2.42, 0.5], [2.45, 0.3]],
     glass: [[-1.15, 0.94], [-0.62, 1.1], [0.42, 1.06], [1.05, 0.8]],
     extras: ['bigWing', 'diffuser'] },
   { name: 'supercar', weight: 3, width: 2.0, wheelR: 0.37, wheelbase: 1.58,
-    palette: ['#ffd60a', '#06d6a0', '#ef476f', '#118ab2', '#f8f9fa'],
+    palette: ['#e8c766', '#2a9d8f', '#c65d74', '#3586a3', '#f8f9fa'],
     body: [[-2.35, 0.3], [-2.36, 0.82], [-1.55, 0.9], [-0.55, 1.16], [0.7, 1.12], [1.7, 0.68], [2.38, 0.52], [2.4, 0.3]],
     glass: [[-1.0, 0.92], [-0.48, 1.14], [0.58, 1.1], [1.18, 0.78]],
     extras: ['wing'] },
@@ -967,7 +1513,7 @@ const CAR_MODELS = [
     glass: [[-0.95, 1.02], [-0.4, 1.32], [0.66, 1.28], [1.15, 0.96]],
     extras: ['lipSpoiler'] },
   { name: 'convertible', weight: 3, width: 1.88, wheelR: 0.37, wheelbase: 1.5,
-    palette: ['#d90429', '#ffb703', '#8ecae6', '#e8e8e6'],
+    palette: ['#b3232a', '#d9a441', '#8ecae6', '#e8e8e6'],
     body: [[-2.28, 0.32], [-2.3, 0.9], [-1.2, 0.96], [0.9, 0.96], [1.6, 0.9], [2.3, 0.76], [2.32, 0.34]],
     glass: [[0.55, 0.96], [0.95, 1.32], [1.12, 0.96]],
     extras: ['openTop'] },
@@ -992,7 +1538,7 @@ const CAR_MODELS = [
     glass: [[-1.0, 1.06], [-0.48, 1.42], [0.72, 1.42], [1.22, 1.04]],
     extras: [] },
   { name: 'hatchback', weight: 10, width: 1.82, wheelR: 0.35, wheelbase: 1.38,
-    palette: ['#e63946', '#457b9d', '#f4a261', '#a8dadc', '#e8e8e6'],
+    palette: ['#c65d74', '#457b9d', '#d97a36', '#a8dadc', '#e8e8e6'],
     body: [[-2.05, 0.34], [-2.08, 1.28], [-1.15, 1.46], [0.65, 1.46], [1.35, 1.02], [2.08, 0.88], [2.1, 0.36]],
     glass: [[-1.72, 1.08], [-1.08, 1.44], [0.58, 1.44], [1.1, 1.06]],
     extras: [] },
@@ -1012,7 +1558,7 @@ const CAR_MODELS = [
     glass: [[-2.05, 1.16], [-1.22, 1.69], [0.68, 1.69], [1.3, 1.18]],
     extras: ['roofRails'] },
   { name: 'luxury SUV', weight: 5, width: 2.02, wheelR: 0.44, wheelbase: 1.62,
-    palette: ['#14181d', '#e8e8e6', '#343a40', '#5a189a'],
+    palette: ['#14181d', '#e8e8e6', '#343a40', '#5d4a7a'],
     body: [[-2.5, 0.46], [-2.52, 1.58], [-1.35, 1.78], [0.8, 1.78], [1.62, 1.22], [2.5, 1.1], [2.52, 0.48]],
     glass: [[-2.12, 1.2], [-1.28, 1.75], [0.72, 1.75], [1.36, 1.22]],
     extras: ['chromeTrim', 'roofRails'] },
@@ -1047,7 +1593,7 @@ const CAR_MODELS = [
     glass: [[-2.05, 1.16], [-1.22, 1.69], [0.68, 1.69], [1.3, 1.18]],
     extras: ['securityStripe', 'lightBar'] },
   { name: 'snowplow pickup', weight: 2, width: 2.02, wheelR: 0.45, wheelbase: 1.78,
-    palette: ['#f77f00', '#e8e8e6'],
+    palette: ['#e07b2a', '#e8e8e6'],
     body: [[-2.65, 0.46], [-2.67, 1.18], [-0.55, 1.18], [-0.35, 1.78], [1.05, 1.78], [1.45, 1.22], [2.65, 1.14], [2.67, 0.48]],
     glass: [[-0.28, 1.24], [-0.18, 1.74], [0.96, 1.74], [1.26, 1.26]],
     extras: ['bed', 'plow'] },
@@ -1207,27 +1753,79 @@ function specialVehicleParts(type) {
 // road/path, or inside a building. Service drive-aisles inside lots are
 // allowed (they are part of the lot surface).
 let ALL_PARKING_SPOTS = null;
-function parkingSpots(rand, keepProbability = 0.6) {
+// Lot orientation from polygon principal axis (PCA of vertices), so stalls
+// align with the lot itself, not the world axes. Rows are double-loaded:
+// 5.0 m stall depth + 6.0 m driving aisle + 5.0 m stall = 16 m module,
+// stalls 2.7 m wide perpendicular to the aisle, nose toward the aisle.
+function lotAxis(poly) {
+  const cx = poly.reduce((n, p) => n + p[0], 0) / poly.length;
+  const cz = poly.reduce((n, p) => n + p[1], 0) / poly.length;
+  let sxx = 0; let szz = 0; let sxz = 0;
+  for (const [x, z] of poly) { const dx = x - cx; const dz = z - cz; sxx += dx * dx; szz += dz * dz; sxz += dx * dz; }
+  const theta = 0.5 * Math.atan2(2 * sxz, sxx - szz);
+  // Axis unit vectors: u along lot, v across lot.
+  return { cx, cz, ux: Math.cos(theta), uz: Math.sin(theta), vx: -Math.sin(theta), vz: Math.cos(theta) };
+}
+function parkingSpots(rand, keepProbability = 0.45) {
   if (!rand && keepProbability === 1 && ALL_PARKING_SPOTS) return ALL_PARKING_SPOTS;
   const spots = [];
   const publicRoad = (seg) => seg.subtype !== 'rail' && seg.cls !== 'service';
   for (const land of CAMPUS_LAND.filter((l) => l.kind === 'parking')) {
-    const [minX, maxX, minZ, maxZ] = polyBBox(land.poly);
-    const alongX = (maxX - minX) >= (maxZ - minZ);
-    const heading = alongX ? 0 : Math.PI / 2;
-    const fx = Math.sin(heading); const fz = Math.cos(heading);
-    const rx = Math.cos(heading); const rz = -Math.sin(heading);
-    for (let x = minX + 4; x < maxX - 3; x += alongX ? 3.1 : 6.4) {
-      for (let z = minZ + 4; z < maxZ - 3; z += alongX ? 6.4 : 3.1) {
-        if (!pointInPoly(x, z, land.poly)) continue;
+    const { cx, cz, ux, uz, vx, vz } = lotAxis(land.poly);
+    const us = land.poly.map(([x, z]) => (x - cx) * ux + (z - cz) * uz);
+    const vs = land.poly.map(([x, z]) => (x - cx) * vx + (z - cz) * vz);
+    const uMin = Math.min(...us); const uMax = Math.max(...us);
+    const vMin = Math.min(...vs); const vMax = Math.max(...vs);
+    if (uMax - uMin < 12 || vMax - vMin < 11) continue; // too small: leave empty
+    // Row centre lines across the lot: first row head at vMin+0.6,
+    // then 16 m double-loaded modules.
+    const rows = [];
+    for (let head = vMin + 0.6; head + 5 <= vMax - 0.4; head += 16) {
+      rows.push({ centre: head + 2.5, nose: 1 }); // nose toward +v aisle
+      if (head + 16 <= vMax - 0.4) rows.push({ centre: head + 13.5, nose: -1 });
+    }
+    for (const row of rows) {
+      // Car heading: forward = nose direction across lot.
+      const fx = vx * row.nose; const fz = vz * row.nose;
+      const heading = Math.atan2(fx, fz);
+      for (let u = uMin + 2.2; u <= uMax - 2.2; u += 2.7) {
+        const x = cx + ux * u + vx * row.centre;
+        const z = cz + uz * u + vz * row.centre;
         if (rand && rand() >= keepProbability) continue;
-        const corners = [[2.8, 1.3], [2.8, -1.3], [-2.8, 1.3], [-2.8, -1.3]]
-          .map(([a, b]) => [x + fx * a + rx * b, z + fz * a + rz * b]);
-        const ok = [[x, z], ...corners].every(([cx, cz]) => pointInPoly(cx, cz, land.poly)
-          && !inAnyBuilding(cx, cz) && roadEdgeDistance(cx, cz, publicRoad) >= 0);
+        const corners = [[2.45, 1.25], [2.45, -1.25], [-2.45, 1.25], [-2.45, -1.25]]
+          .map(([a, b]) => [x + fx * a + ux * b, z + fz * a + uz * b]);
+        const ok = [[x, z], ...corners].every(([px, pz]) => pointInPoly(px, pz, land.poly)
+          && !inAnyBuilding(px, pz) && roadEdgeDistance(px, pz, publicRoad) >= 0);
         if (ok) spots.push([x, z, heading]);
       }
     }
+  }
+  if (!rand && keepProbability === 1) ALL_PARKING_SPOTS = spots;
+  return spots;
+}
+
+// Hero showcase cars snap to validated stalls (see addHeroVehicles); the
+// fleet must not also park in those stalls. Replace any fleet spot that
+// lands on a hero stall with an unused validated stall, in place, so the
+// fleet count and assignment order do not regress.
+function reserveHeroStalls(spots) {
+  const reserved = resolveHeroSpots().flat();
+  if (!reserved.length) return spots;
+  const nearHero = (x, z) => reserved.some(([hx, hz]) => Math.hypot(x - hx, z - hz) < 1.7);
+  const taken = new Set(spots.map(([x, z]) => `${x},${z}`));
+  const spare = parkingSpots(null, 1).filter(([x, z]) => !taken.has(`${x},${z}`) && !nearHero(x, z));
+  const needed = spots.filter(([x, z]) => nearHero(x, z)).length;
+  const usedSpare = new Set();
+  let spareIndex = 0;
+  for (let i = 0; i < spots.length; i += 1) {
+    if (!nearHero(spots[i][0], spots[i][1])) continue;
+    if (!spare.length) break;
+    // Spread replacements across lots instead of clustering in the first.
+    let pickAt = Math.floor((spareIndex + 0.5) * spare.length / Math.max(1, needed)) % spare.length;
+    while (usedSpare.has(pickAt)) pickAt = (pickAt + 1) % spare.length;
+    usedSpare.add(pickAt);
+    spareIndex += 1;
+    spots[i] = spare[pickAt];
   }
   return spots;
 }
@@ -1235,7 +1833,7 @@ function parkingSpots(rand, keepProbability = 0.6) {
 function addCars(scene) {
   let seed = 20261216;
   const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
-  const spots = parkingSpots(rand);
+  const spots = reserveHeroStalls(parkingSpots(rand));
   if (!spots.length) return;
   const totalWeight = CAR_MODELS.reduce((n, m) => n + m.weight, 0);
   const pickModel = (x, z) => {
@@ -1255,10 +1853,9 @@ function addCars(scene) {
   for (const [x, z, angle] of spots) {
     const model = pickModel(x, z);
     const color = model.palette[Math.floor(rand() * model.palette.length)];
-    const heading = angle + (rand() > 0.5 ? Math.PI : 0) + (rand() - 0.5) * 0.045;
-    const cx = x + (rand() - 0.5) * 0.35;
-    const cz = z + (rand() - 0.5) * 0.5;
-    if (PLACEMENT) PLACEMENT.cars.push([cx, cz, heading]);
+    const heading = angle; // exactly aligned with stall lines
+    const cx = x; const cz = z; // centred in stall
+    if (PLACEMENT) PLACEMENT.cars.push([cx, cz, heading, `procedural:${model.name}`]);
     v.set(cx, 0.02, cz);
     m4.compose(v, slopeQuaternion(cx, cz, heading), one);
     const big = ['box truck', 'delivery van', 'tractor', 'minivan', 'pickup', 'snowplow pickup', 'lifted truck'].includes(model.name);
@@ -1285,8 +1882,8 @@ function addCars(scene) {
     dark: mat('#23272b', { roughness: 0.7 }),
     chrome: mat('#c8ced2', { roughness: 0.22, metalness: 0.85 }),
     tire: mat('#14161a', { roughness: 0.96 }),
-    light: mat('#fff3cf', { emissive: '#d9a441', emissiveIntensity: 0.75 }),
-    tail: mat('#c1121f', { emissive: '#7f1d1d', emissiveIntensity: 0.8 }),
+    light: mat('#fff3cf', { emissive: '#d9a441', emissiveIntensity: 0.15 }),
+    tail: mat('#c1121f', { emissive: '#7f1d1d', emissiveIntensity: 0.25 }),
     snow: mat('#f2f6f6', { roughness: 0.95 }),
   };
   const colorObj = new THREE.Color();
@@ -1312,10 +1909,32 @@ const KENNEY_WEIGHTS = [
   ['police', 3], ['race', 2], ['tractor', 2], ['ambulance', 1],
   ['firetruck', 1], ['garbage-truck', 1],
 ];
+// Per-model detail anchors measured from the GLB bounding boxes after the
+// fleet scale (1.25, 1.15, 1.75); front is +z (wheel-front parts sit at +z).
+// [roofY, roofSnowLength, roofSnowZ, halfWidth, mirrorY, mirrorZ, rearZ]
+// Wheels are separate modelled parts in every Kenney vehicle, so the added
+// detail is snow on the roof, mirror housings and a rear plate.
+const KENNEY_DETAIL = {
+  sedan: [1.46, 1.9, -0.2, 0.94, 1.12, 1.05, -2.23],
+  'sedan-sports': [1.23, 1.7, -0.25, 0.81, 0.95, 1.0, -2.23],
+  'hatchback-sports': [1.23, 2.2, -0.35, 0.81, 0.95, 1.25, -2.5],
+  suv: [1.47, 2.6, -0.3, 0.94, 1.14, 1.15, -2.36],
+  'suv-luxury': [1.46, 2.7, -0.3, 0.94, 1.13, 1.25, -2.5],
+  taxi: [1.4, 1.9, -0.2, 0.94, 1.12, 1.15, -2.45],
+  police: [1.4, 1.9, -0.2, 0.94, 1.12, 1.35, -2.71],
+  van: [1.52, 3.4, -0.35, 0.94, 1.18, 1.2, -2.41],
+  truck: [1.46, 1.5, 0.75, 0.94, 1.14, 1.35, -2.58],
+  delivery: [1.87, 4.2, -0.4, 0.94, 1.35, 1.65, -2.85],
+  tractor: [1.8, 1.25, -0.55, 0.84, 1.35, 0.15, -1.93],
+  race: [0.81, 1.1, -0.1, 0.81, 0.68, 0.95, -2.24],
+  ambulance: [2.04, 4.4, -0.45, 0.94, 1.45, 1.65, -2.85],
+  firetruck: [1.93, 4.6, -0.4, 0.94, 1.45, 1.8, -2.98],
+  'garbage-truck': [1.8, 3.6, -0.7, 1.0, 1.4, 1.95, -3.02],
+};
 function addKenneyFleet(scene) {
   let seed = 20261216;
   const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
-  const spots = parkingSpots(rand);
+  const spots = reserveHeroStalls(parkingSpots(rand));
   if (!spots.length) { addCars(scene); return; }
   const totalWeight = KENNEY_WEIGHTS.reduce((n, [, weight]) => n + weight, 0);
   const assignments = new Map();
@@ -1326,10 +1945,9 @@ function addKenneyFleet(scene) {
     else {
       for (const [model, weight] of KENNEY_WEIGHTS) { roll -= weight; if (roll <= 0) { name = model; break; } }
     }
-    const heading = angle + (rand() > 0.5 ? Math.PI : 0) + (rand() - 0.5) * 0.045;
-    const cx = x + (rand() - 0.5) * 0.35;
-    const cz = z + (rand() - 0.5) * 0.5;
-    if (PLACEMENT) PLACEMENT.cars.push([cx, cz, heading]);
+    const heading = angle; // exactly aligned with stall lines
+    const cx = x; const cz = z; // centred in stall
+    if (PLACEMENT) PLACEMENT.cars.push([cx, cz, heading, name]);
     for (const s of [-1.6, 0, 1.6]) addCollider(cx + Math.sin(heading) * s, cz + Math.cos(heading) * s, 1.3);
     if (!assignments.has(name)) assignments.set(name, []);
     assignments.get(name).push([cx, cz, heading]);
@@ -1353,11 +1971,16 @@ function addKenneyFleet(scene) {
         if (object.isMesh) {
           const material = object.material.clone();
           if (texture) material.map = texture;
+          // Desaturate toward realistic fleet colours: grey multiply +
+          // higher roughness kills the toy-like saturation.
+          if (material.color) material.color.set('#c9cdd1');
+          material.roughness = Math.max(material.roughness ?? 0.6, 0.55);
+          if ('envMapIntensity' in material) material.envMapIntensity = 0.45;
           material.needsUpdate = true;
           parts.push({ geo: object.geometry, material, matrix: object.matrixWorld.clone() });
         }
       });
-      const scale = new THREE.Matrix4().makeScale(1.25, 1.15, 1.75); // real-car proportions
+      const scale = new THREE.Matrix4().makeScale(1.15, 1.05, 1.55); // fits 2.7x5.0 stall
       // Ground the model by its real lowest point, not its origin.
       let modelMinY = Infinity;
       for (const part of parts) {
@@ -1398,18 +2021,31 @@ function addTrees(scene) {
   const trees = CAMPUS_TREES.filter(([x, z]) => !inAnyBuilding(x, z)
     && roadEdgeDistance(x, z) >= 0.4
     && !inLandKind(x, z, 'parking') && !inLandKind(x, z, 'water')
-    && !inLandKind(x, z, 'pitch') && !inLandKind(x, z, 'stadium'));
+    && !inLandKind(x, z, 'pitch') && !inLandKind(x, z, 'stadium')
+    // Fairways/greens/tees/bunkers are open on the map; trees sit in rough.
+    && !inLandKind(x, z, 'fairway') && !inLandKind(x, z, 'green')
+    && !inLandKind(x, z, 'tee') && !inLandKind(x, z, 'bunker'));
   if (PLACEMENT) PLACEMENT.trees.push(...trees.map(([x, z]) => [x, z]));
   for (const [x, z] of trees) addCollider(x, z, 0.6);
-  const pines = trees.filter((_, i) => i % 5 < 3);
-  const bare = trees.filter((_, i) => i % 5 >= 3);
+  // Species/size variety at the same surveyed positions: broad pines,
+  // narrow spruces, bare deciduous and round winter crowns, each tree with
+  // its own size factor (shared by trunk/crown/limbs so parts stay joined).
+  const tagged = trees.map(([x, z, scale], i) => [x, z, scale, i]);
+  const pines = tagged.filter(([, , , i]) => i % 5 < 3);
+  const bare = tagged.filter(([, , , i]) => i % 5 >= 3);
+  const round = bare.filter(([, , , i]) => hash01(i, 37) < 0.4);
+  const bareOnly = bare.filter(([, , , i]) => hash01(i, 37) >= 0.4);
+  const sizeVar = (i) => 0.88 + hash01(i, 41) * 0.3;
+  const spruce = (i) => hash01(i, 31) < 0.35;
   const m4 = new THREE.Matrix4(); const q = new THREE.Quaternion();
   const v = new THREE.Vector3(); const s = new THREE.Vector3();
-  const instanced = (geo, material, list, scaleMul, colors = null) => {
+  const instanced = (geo, material, list, scaleMul, colors = null, shapeFn = null) => {
     const mesh = new THREE.InstancedMesh(geo, material, list.length);
     const col = new THREE.Color();
-    list.forEach(([x, z, scale], i) => {
-      v.set(x, 0, z); s.setScalar(scale * scaleMul);
+    list.forEach(([x, z, scale, idx], i) => {
+      const base = scale * scaleMul * sizeVar(idx ?? i);
+      const [fx, fy, fz] = shapeFn ? shapeFn(idx ?? i) : [1, 1, 1];
+      v.set(x, 0, z); s.set(base * fx, base * fy, base * fz);
       m4.compose(v, q, s); mesh.setMatrixAt(i, m4);
       if (colors) mesh.setColorAt(i, col.set(colors[i % colors.length]));
     });
@@ -1418,33 +2054,47 @@ function addTrees(scene) {
     return mesh;
   };
   const trunkGeo = new THREE.CylinderGeometry(0.16, 0.26, 2.4, 6); trunkGeo.translate(0, 1.2, 0);
-  tag(instanced(trunkGeo, mat('#ffffff'), trees, 1.7,
-    ['#5d4632', '#6e5540', '#4e3a2a', '#7a6248']), 'treeTrunks');
+  tag(instanced(trunkGeo, mat('#ffffff'), tagged, 1.7,
+    ['#5d4632', '#6e5540', '#4e3a2a', '#7a6248'],
+    (i) => (spruce(i) && i % 5 < 3 ? [0.85, 1.15, 0.85] : [1, 1, 1])), 'treeTrunks');
   const crownGeo = new THREE.ConeGeometry(2.1, 6.4, 8); crownGeo.translate(0, 5.4, 0);
   tag(instanced(crownGeo, mat('#ffffff', { flatShading: true }), pines, 1.55,
-    ['#1f5c3a', '#276b42', '#1a4f33', '#2e7a4a', '#245e46']), 'treeCrowns');
+    ['#1f5c3a', '#276b42', '#1a4f33', '#2e7a4a', '#245e46'],
+    (i) => (spruce(i) ? [0.72, 1.22, 0.72]
+      : [0.94 + hash01(i, 43) * 0.16, 0.95 + hash01(i, 47) * 0.14, 0.94 + hash01(i, 53) * 0.16])), 'treeCrowns');
   // Second, narrower pine tier for a layered silhouette.
   const tierGeo = new THREE.ConeGeometry(1.45, 4.2, 8); tierGeo.translate(0, 8.3, 0);
   tag(instanced(tierGeo, mat('#ffffff', { flatShading: true }), pines, 1.55,
-    ['#276b42', '#1f5c3a', '#2e7a4a', '#1a4f33']), 'treeCrownTiers');
+    ['#276b42', '#1f5c3a', '#2e7a4a', '#1a4f33'],
+    (i) => (spruce(i) ? [0.7, 1.18, 0.7] : [1, 1, 1])), 'treeCrownTiers');
   const snowGeo = new THREE.ConeGeometry(1.35, 3.6, 8); snowGeo.translate(0, 7.4, 0);
   tag(instanced(snowGeo, mat('#ffffff', { flatShading: true }), pines, 1.55,
-    ['#e8f0ec', '#dfe9e4', '#f2f6f2']), 'treeSnow');
+    ['#e8f0ec', '#dfe9e4', '#f2f6f2'],
+    (i) => (spruce(i) ? [0.72, 1.12, 0.72] : [1, 1, 1])), 'treeSnow');
   // Bare winter deciduous trees: sparse branch cone plus real branch limbs.
   const branchGeo = new THREE.ConeGeometry(2.5, 5.6, 7); branchGeo.translate(0, 5.6, 0);
-  tag(instanced(branchGeo, mat('#ffffff', { flatShading: true, transparent: true, opacity: 0.5 }), bare, 1.5,
+  tag(instanced(branchGeo, mat('#ffffff', { flatShading: true, transparent: true, opacity: 0.5 }), bareOnly, 1.5,
     ['#6b5a4a', '#7a6752', '#5c4c3e']), 'treeBranches');
+  // Round winter crowns (dense ornamental/oak silhouettes) for the rest.
+  const roundGeo = new THREE.SphereGeometry(2.35, 10, 7); roundGeo.translate(0, 5.9, 0);
+  tag(instanced(roundGeo, mat('#ffffff', { flatShading: true }), round, 1.45,
+    ['#5c6e46', '#6b7a4e', '#54663f', '#71684a'],
+    (i) => [0.95 + hash01(i, 59) * 0.2, 0.8, 0.95 + hash01(i, 61) * 0.2]), 'treeRoundCrowns');
+  const roundSnowGeo = new THREE.SphereGeometry(1.7, 9, 6); roundSnowGeo.translate(0, 7.35, 0);
+  tag(instanced(roundSnowGeo, mat('#ffffff', { flatShading: true }), round, 1.45,
+    ['#e8f0ec', '#f2f6f2'], () => [1, 0.42, 1]), 'treeRoundSnow');
   const limbGeo = new THREE.CylinderGeometry(0.035, 0.09, 1, 5); limbGeo.translate(0, 0.5, 0);
   const limbs = new THREE.InstancedMesh(limbGeo, mat('#5c4a38'), bare.length * 4);
   {
     const e = new THREE.Euler(); const qq = new THREE.Quaternion();
     let li = 0;
-    bare.forEach(([x, z, scale], i) => {
+    bare.forEach(([x, z, scale, idx]) => {
+      const grown = scale * sizeVar(idx);
       for (let k = 0; k < 4; k += 1) {
-        const yaw = i * 1.7 + k * (Math.PI / 2) + 0.4;
+        const yaw = idx * 1.7 + k * (Math.PI / 2) + 0.4;
         e.set(0.55 + (k % 2) * 0.22, yaw, 0, 'YXZ'); qq.setFromEuler(e);
-        v.set(x, 3.1 * scale, z);
-        s.set(scale, (3.6 + (k % 3)) * scale, scale);
+        v.set(x, 3.1 * grown, z);
+        s.set(grown, (3.6 + (k % 3)) * grown, grown);
         m4.compose(v, qq, s); limbs.setMatrixAt(li, m4); li += 1;
       }
     });
@@ -1457,7 +2107,10 @@ function addTrees(scene) {
 function addLampsAndBanners(scene) {
   const positions = [];
   for (const road of CAMPUS_ROADS) {
-    if (!['primary', 'residential', 'tertiary'].includes(road.cls)) continue;
+    // University Avenue is 'unclassified' in the data; the main entrance
+    // avenue must have lamps/banners like the other named avenues.
+    if (!['primary', 'residential', 'tertiary'].includes(road.cls)
+      && road.name !== 'University Avenue') continue;
     let carry = 0;
     for (let i = 1; i < road.points.length; i += 1) {
       const [ax, az] = road.points[i - 1]; const [bx, bz] = road.points[i];
@@ -1481,9 +2134,10 @@ function addLampsAndBanners(scene) {
   if (PLACEMENT) PLACEMENT.lamps.push(...positions.map(([x, z]) => [x, z]));
   const poleGeo = new THREE.CylinderGeometry(0.09, 0.13, 6.2, 7); poleGeo.translate(0, 3.1, 0);
   const poles = new THREE.InstancedMesh(poleGeo, mat('#28343a', { metalness: 0.45, roughness: 0.6 }), positions.length);
-  const headGeo = new THREE.SphereGeometry(0.34, 10, 8); headGeo.translate(0, 6.3, 0);
-  const heads = new THREE.InstancedMesh(headGeo,
-    mat('#ffe4aa', { emissive: '#d58b36', emissiveIntensity: 1.1 }), positions.length);
+  // One head design only: the detail pass adds twin arms/heads; the old
+  // centre sphere made every lamp read as three heads in daytime glare.
+  const heads = new THREE.InstancedMesh(new THREE.SphereGeometry(0.01, 4, 3),
+    mat('#ffe4aa'), 0);
   const m4 = new THREE.Matrix4(); const q = new THREE.Quaternion();
   const v = new THREE.Vector3(); const one = new THREE.Vector3(1, 1, 1);
   positions.forEach(([x, z], i) => {
@@ -1505,27 +2159,47 @@ function addLampsAndBanners(scene) {
   const bannerMat = new THREE.MeshStandardMaterial({ map: bannerTex, side: THREE.DoubleSide, roughness: 0.8 });
   const wreathGeo = new THREE.TorusGeometry(0.55, 0.18, 8, 18);
   const wreathMat = mat('#2c5c40', { flatShading: true });
-  let bannerCount = 0;
-  for (const [x, z, angle, name] of positions) {
-    if (!name || bannerCount >= 46) continue;
-    if (!['West Maumee Street', 'University Avenue', 'Park Avenue', 'College Street'].includes(name)) continue;
+  // Per-street quotas with even stride selection: the old first-come cap
+  // starved eastern Maumee/Thunder and gave University Avenue none.
+  const BANNER_STREETS = ['West Maumee Street', 'University Avenue',
+    'Thunder Drive', 'Park Avenue', 'College Street'];
+  const eligible = positions.filter(([, , , name]) => BANNER_STREETS.includes(name));
+  const bannerLamps = [];
+  for (const street of BANNER_STREETS) {
+    const onStreet = eligible.filter(([, , , name]) => name === street)
+      .sort((a, b) => (a[0] + a[1]) - (b[0] + b[1]));
+    if (!onStreet.length) continue;
+    const quota = Math.max(2, Math.round(72 * onStreet.length / Math.max(1, eligible.length)));
+    const stride = Math.max(1, Math.floor(onStreet.length / quota));
+    for (let i = 0; i < onStreet.length && bannerLamps.filter(
+      ([, , , n]) => n === street,
+    ).length < quota; i += stride) bannerLamps.push(onStreet[i]);
+  }
+  BANNER_LAMP_KEYS = new Set(bannerLamps.map(([x, z]) => `${x.toFixed(1)},${z.toFixed(1)}`));
+  if (PLACEMENT) PLACEMENT.banners = bannerLamps.map(([x, z, , name]) => [name, x, z]);
+  for (const [x, z, angle] of bannerLamps) {
     const lampGroup = new THREE.Group();
+    const perpX = Math.cos(angle); const perpZ = -Math.sin(angle);
+    const bracket = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.07, 0.07),
+      mat('#28343a', { metalness: 0.45, roughness: 0.6 }));
+    bracket.position.set(perpX * 0.28, 5.95, perpZ * 0.28);
+    bracket.rotation.y = angle + Math.PI / 2;
+    lampGroup.add(bracket);
     const banner = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 2.75), bannerMat);
-    banner.position.y = 4.5;
+    banner.position.set(perpX * 0.55, 4.5, perpZ * 0.55);
     banner.rotation.y = angle;
     lampGroup.add(banner);
     const wreath = new THREE.Mesh(wreathGeo, wreathMat);
-    wreath.position.y = 3.1;
+    wreath.position.set(perpX * 0.55, 3.1, perpZ * 0.55);
     wreath.rotation.y = angle;
     lampGroup.add(wreath);
     const bow = new THREE.Mesh(new THREE.SphereGeometry(0.2, 8, 8), mat('#b3232a'));
-    bow.position.y = 2.62;
+    bow.position.set(perpX * 0.55, 2.62, perpZ * 0.55);
     lampGroup.add(bow);
     lampGroup.position.set(x, heightAt(x, z), z);
     lampGroup.userData.noDrape = true;
     tag(lampGroup, 'lampBanner');
     scene.add(lampGroup);
-    bannerCount += 1;
   }
 }
 
@@ -1572,147 +2246,262 @@ function addRoofDetails(scene, building, height, roofColor, baseY = 0) {
     tag(chimney, 'chimney');
     chimney.castShadow = true;
     scene.add(chimney);
-    const snowCap = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.32, 1.55), mat('#eef3f1'));
+    const snowCap = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.32, 1.55), mat('#edf2f7'));
     snowCap.position.set(x, baseY + height + 5.25, cz);
     snowCap.userData.noDrape = true;
     scene.add(snowCap);
   }
 }
 
-// Gold stall lines in the parking lots, as drawn on the illustrated map.
+// Stall lines: thin faded paint, drawn from the exact spot transform
+// cars park in (same centre + heading), side lines + head line only.
 function addParkingLines(scene) {
-  const spots = [];
-  for (const land of CAMPUS_LAND.filter((l) => l.kind === 'parking')) {
-    const [minX, maxX, minZ, maxZ] = polyBBox(land.poly);
-    const alongX = (maxX - minX) >= (maxZ - minZ);
-    for (let x = minX + 3; x < maxX - 2; x += alongX ? 3.1 : 6.4) {
-      for (let z = minZ + 3; z < maxZ - 2; z += alongX ? 6.4 : 3.1) {
-        if (pointInPoly(x, z, land.poly)) spots.push([x, z, alongX ? 0 : Math.PI / 2]);
-      }
-    }
-  }
+  const spots = parkingSpots(null, 1);
   if (!spots.length) return;
-  const geo = new THREE.PlaneGeometry(0.18, 5.4);
-  geo.rotateX(-Math.PI / 2);
-  geo.translate(1.55, 0, 0);
-  const lines = new THREE.InstancedMesh(geo, mat('#e0b400', { side: THREE.DoubleSide }), spots.length);
-  const m4 = new THREE.Matrix4(); const q = new THREE.Quaternion();
-  const e = new THREE.Euler(); const v = new THREE.Vector3(); const one = new THREE.Vector3(1, 1, 1);
+  const sideGeo = new THREE.PlaneGeometry(0.11, 5.0);
+  sideGeo.rotateX(-Math.PI / 2);
+  const headGeo = new THREE.PlaneGeometry(2.7, 0.11);
+  headGeo.rotateX(-Math.PI / 2);
+  const paint = mat('#d6ba6d', { side: THREE.DoubleSide, roughness: 0.95 }); // faded gold, per map
+  const sides = new THREE.InstancedMesh(sideGeo, paint, spots.length * 2);
+  const heads = new THREE.InstancedMesh(headGeo, paint, spots.length);
+  const m4 = new THREE.Matrix4(); const v = new THREE.Vector3();
+  const one = new THREE.Vector3(1, 1, 1);
+  let idx = 0;
   spots.forEach(([x, z, angle], i) => {
-    v.set(x, 0.055, z);
-    m4.compose(v, slopeQuaternion(x, z, angle), one); lines.setMatrixAt(i, m4);
+    const rx = Math.cos(angle); const rz = -Math.sin(angle); // right
+    const fx = Math.sin(angle); const fz = Math.cos(angle); // nose/aisle
+    for (const side of [-1.35, 1.35]) {
+      const lx = x + rx * side; const lz = z + rz * side;
+      v.set(lx, heightAt(lx, lz) + 0.045, lz);
+      m4.compose(v, slopeQuaternion(lx, lz, angle), one);
+      sides.setMatrixAt(idx, m4); idx += 1;
+    }
+    const hx = x - fx * 2.5; const hz = z - fz * 2.5; // head, opposite aisle
+    v.set(hx, heightAt(hx, hz) + 0.045, hz);
+    m4.compose(v, slopeQuaternion(hx, hz, angle), one);
+    heads.setMatrixAt(i, m4);
   });
-  tag(lines, 'parkingLines');
-  scene.add(lines);
+  sides.userData.noDrape = true; heads.userData.noDrape = true;
+  tag(sides, 'parkingLines'); tag(heads, 'parkingLineHeads');
+  scene.add(sides); scene.add(heads);
 }
 
-// Ryan Tennis Center courts, Jannen Field baseball diamond, quad brick allée
+// Ryan Tennis Center courts, Jannen/softball diamonds, quad brick walk
 // with flag poles, Taylor Hall cupola, James Center teal roof section and a
-// navy stadium scoreboard — features drawn on the illustrated map.
+// navy stadium scoreboard — features drawn on the illustrated map, placed
+// from the real polygons (v0.27.0 map-verification pass).
+
+// Open-front dugout: back wall, roof on posts, bench. Faces +Z locally.
+function addDugout(scene, x, z, yaw, length = 11) {
+  const group = new THREE.Group();
+  const navy = mat('#1b3a6b');
+  const back = new THREE.Mesh(new THREE.BoxGeometry(length, 2.6, 0.35), navy);
+  back.position.set(0, 1.3, -1.5);
+  back.castShadow = true;
+  group.add(back);
+  for (const side of [-1, 1]) {
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(0.35, 2.6, 3.2), navy);
+    wall.position.set(side * (length / 2 - 0.18), 1.3, 0);
+    group.add(wall);
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 2.9, 7),
+      mat('#39444a', { metalness: 0.5, roughness: 0.5 }));
+    post.position.set(side * (length / 2 - 0.4), 1.45, 1.5);
+    group.add(post);
+  }
+  const roof = new THREE.Mesh(new THREE.BoxGeometry(length + 0.6, 0.22, 3.9), navy);
+  roof.position.set(0, 2.85, 0);
+  roof.castShadow = true;
+  group.add(roof);
+  const snow = new THREE.Mesh(new THREE.BoxGeometry(length + 0.6, 0.14, 3.9), mat('#edf2f7'));
+  snow.position.set(0, 3.03, 0);
+  group.add(snow);
+  const bench = new THREE.Mesh(new THREE.BoxGeometry(length - 1.6, 0.14, 0.5),
+    mat('#7a5c40'));
+  bench.position.set(0, 0.55, -0.9);
+  group.add(bench);
+  group.position.set(x, heightAt(x, z) - 0.04, z);
+  group.rotation.y = yaw;
+  group.userData.noDrape = true;
+  tag(group, 'dugout');
+  scene.add(group);
+  addCollider(x, z, length / 2.6);
+}
+
+// Baseball/softball diamond with home at the NW corner, foul lines east
+// and south, outfield to the SE — the orientation of both real field
+// polygons. Grass infield with dirt cutouts only (home circle, mound,
+// base cutouts, basepaths), not a full dirt square.
+function addDiamond(scene, centre, basepath, foulEastX, foulSouthZ, label) {
+  const dirt = mat('#d9b380', { roughness: 1, side: THREE.DoubleSide });
+  const home = [centre.x - basepath / 2, centre.z - basepath / 2];
+  const first = [home[0] + basepath, home[1]];
+  const second = [home[0] + basepath, home[1] + basepath];
+  const third = [home[0], home[1] + basepath];
+  const disc = (x, z, r, kind) => {
+    const geo = new THREE.CircleGeometry(r, 20);
+    geo.rotateX(-Math.PI / 2);
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i += 1) {
+      pos.setY(i, heightAt(x + pos.getX(i), z + pos.getZ(i)) + 0.055);
+    }
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, dirt);
+    mesh.position.set(x, 0, z);
+    mesh.userData.noDrape = true;
+    tag(mesh, kind);
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+  };
+  disc(home[0], home[1], 3.2, 'homePlate');
+  disc(first[0], first[1], 1.9, 'baseCutout');
+  disc(second[0], second[1], 1.9, 'baseCutout');
+  disc(third[0], third[1], 1.9, 'baseCutout');
+  // Dirt basepaths between the cutouts.
+  const pathPairs = [[home, first], [first, second], [second, third], [third, home]];
+  for (const [[ax, az], [bx, bz]] of pathPairs) {
+    dSegment(scene, 'basepaths', ax, az, bx, bz, 1.15, 0.04, '#d9b380', 'paint', 0.045);
+  }
+  // Warning-track arc of dirt inside the outfield fence line.
+  const mound = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 3.4, 1.0, 16), dirt);
+  mound.position.set(centre.x, heightAt(centre.x, centre.z) + 0.18, centre.z);
+  mound.userData.noDrape = true;
+  tag(mound, 'mound');
+  scene.add(mound);
+  const rubber = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.1, 0.2), mat('#f2f3ee'));
+  rubber.position.set(centre.x, heightAt(centre.x, centre.z) + 0.72, centre.z);
+  rubber.userData.noDrape = true;
+  tag(rubber, 'pitchingRubber');
+  scene.add(rubber);
+  if (PLACEMENT) {
+    PLACEMENT.diamonds.push({
+      label, home, first, second, third,
+      mound: [centre.x, centre.z], foulEastX, foulSouthZ,
+    });
+  }
+  return { home, first, second, third };
+}
+
 function addMapFeatures(scene) {
-  const place = (name) => CAMPUS_LOCATIONS.find((p) => p.name.includes(name));
-  const tennis = place('Ryan Tennis Center');
-  if (tennis) {
-    addDrapedPlane(scene, 66, 38, tennis.x, tennis.z,
-      mat('#557f52', { roughness: 1, side: THREE.DoubleSide }), 0.045, 0, 'tennisSurround');
-    for (let i = 0; i < 6; i += 1) {
-      const x = tennis.x - 27.5 + i * 11;
-      addDrapedPlane(scene, 9.2, 21, x, tennis.z,
-        mat('#2e5fa3', { roughness: 0.95, side: THREE.DoubleSide }), 0.06, 0, 'tennisCourt');
-      const lineMat = mat('#eef0e2', { side: THREE.DoubleSide });
-      for (const dz of [-10.2, 10.2]) {
-        addDrapedPlane(scene, 8.4, 0.28, x, tennis.z + dz, lineMat, 0.075, 0, 'tennisLine');
+  const place = (name) => CAMPUS_LOCATIONS.find((placeItem) => placeItem.name.includes(name));
+  // Ryan Tennis Center: 6 courts in two groups (2 west + 4 east) on the
+  // real court-polygon centres, spanning x -253.7..-149.0 at z ~-73.6.
+  const tennisPolys = CAMPUS_LAND
+    .filter((land) => land.kind === 'pitch')
+    .map((land) => ({ land, box: polyBBox(land.poly) }))
+    .filter(({ box }) => box[1] - box[0] < 20 && box[3] - box[2] < 30)
+    .sort((a, b) => a.box[0] - b.box[0]);
+  if (tennisPolys.length) {
+    const centres = tennisPolys.map(({ box }) => [(box[0] + box[1]) / 2, (box[2] + box[3]) / 2]);
+    const surroundMat = mat('#6b9a58', { roughness: 1, side: THREE.DoubleSide });
+    // Two surround slabs, one per group, with the central walkway gap open.
+    for (const group of [centres.slice(0, 2), centres.slice(2)]) {
+      if (!group.length) continue;
+      const minX = Math.min(...group.map(([x]) => x)) - 9;
+      const maxX = Math.max(...group.map(([x]) => x)) + 9;
+      addDrapedPlane(scene, maxX - minX, 31, (minX + maxX) / 2, -73.6,
+        surroundMat, 0.045, 0, 'tennisSurround');
+    }
+    const courtMat = mat('#3586a3', { roughness: 0.95, side: THREE.DoubleSide });
+    const lineMat = mat('#eef0e2', { side: THREE.DoubleSide });
+    for (const [x, z] of centres) {
+      addDrapedPlane(scene, 11, 23.8, x, z, courtMat, 0.06, 0, 'tennisCourt');
+      for (const dz of [-11.9, 11.9]) {
+        addDrapedPlane(scene, 10.2, 0.28, x, z + dz, lineMat, 0.075, 0, 'tennisLine');
       }
-      const net = new THREE.Mesh(new THREE.BoxGeometry(9.6, 1.5, 0.12),
+      const net = new THREE.Mesh(new THREE.BoxGeometry(11.4, 1.5, 0.12),
         mat('#20303a', { transparent: true, opacity: 0.85 }));
-      net.position.set(x, heightAt(x, tennis.z) + 0.32, tennis.z);
+      net.position.set(x, heightAt(x, z) + 0.32, z);
       net.userData.noDrape = true;
       tag(net, 'netTennis');
       scene.add(net);
     }
-    const fenceMat = mat('#1f5c3a', { transparent: true, opacity: 0.5, side: THREE.DoubleSide });
-    for (const [x, z, wdt, rot] of [
-      [tennis.x, tennis.z - 19, 66, 0], [tennis.x, tennis.z + 19, 66, 0],
-      [tennis.x - 33, tennis.z, 38, Math.PI / 2], [tennis.x + 33, tennis.z, 38, Math.PI / 2],
-    ]) {
+    if (PLACEMENT) PLACEMENT.tennisCourts = centres;
+    const fenceMat = mat('#2c5c40', { transparent: true, opacity: 0.5, side: THREE.DoubleSide });
+    const fenceRun = (x, z, wdt, rot) => {
       const fenceGeo = new THREE.PlaneGeometry(wdt, 3.5, Math.ceil(wdt / 4), 1);
-      {
-        const pos = fenceGeo.attributes.position;
-        const cos = Math.cos(rot); const sin = Math.sin(rot);
-        for (let i = 0; i < pos.count; i += 1) {
-          const lx = pos.getX(i);
-          pos.setY(i, pos.getY(i) + heightAt(x + lx * cos, z - lx * sin) - heightAt(x, z));
-        }
-        fenceGeo.computeVertexNormals();
+      const pos = fenceGeo.attributes.position;
+      const cos = Math.cos(rot); const sin = Math.sin(rot);
+      for (let i = 0; i < pos.count; i += 1) {
+        const lx = pos.getX(i);
+        pos.setY(i, pos.getY(i) + heightAt(x + lx * cos, z - lx * sin) - heightAt(x, z));
       }
+      fenceGeo.computeVertexNormals();
       const fence = new THREE.Mesh(fenceGeo, fenceMat);
       fence.position.set(x, heightAt(x, z) + 1.45, z);
       fence.rotation.y = rot;
       fence.userData.noDrape = true;
       tag(fence, 'fenceTennis');
       scene.add(fence);
+    };
+    for (const group of [centres.slice(0, 2), centres.slice(2)]) {
+      if (!group.length) continue;
+      const minX = Math.min(...group.map(([x]) => x)) - 9;
+      const maxX = Math.max(...group.map(([x]) => x)) + 9;
+      const midX = (minX + maxX) / 2;
+      fenceRun(midX, -89.1, maxX - minX, 0);
+      fenceRun(midX, -58.1, maxX - minX, 0);
+      fenceRun(minX, -73.6, 31, Math.PI / 2);
+      fenceRun(maxX, -73.6, 31, Math.PI / 2);
     }
   }
   const jannen = place('Jannen Field');
   if (jannen) {
-    const dirt = mat('#d9b380', { roughness: 1, side: THREE.DoubleSide });
-    const infield = new THREE.Mesh(drapedPolygonGeometry(
-      [[jannen.x - 13.4, jannen.z - 13.4], [jannen.x + 13.4, jannen.z - 13.4],
-       [jannen.x + 13.4, jannen.z + 13.4], [jannen.x - 13.4, jannen.z + 13.4]], [], 0.05, 5,
-    ), dirt);
-    infield.userData.noDrape = true;
-    tag(infield, 'infield');
-    infield.receiveShadow = true;
-    scene.add(infield);
-    const mound = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 3.4, 1.2, 16), dirt);
-    mound.position.set(jannen.x, heightAt(jannen.x, jannen.z) - 0.05, jannen.z);
-    mound.userData.noDrape = true;
-    tag(mound, 'mound');
-    scene.add(mound);
-    const homeGeo = new THREE.CircleGeometry(3.2, 18);
-    homeGeo.rotateX(-Math.PI / 2);
-    {
-      const pos = homeGeo.attributes.position;
-      for (let i = 0; i < pos.count; i += 1) {
-        pos.setY(i, heightAt(jannen.x + pos.getX(i), jannen.z + 17 + pos.getZ(i)) + 0.06);
-      }
-      homeGeo.computeVertexNormals();
-    }
-    const home = new THREE.Mesh(homeGeo, dirt);
-    home.position.set(jannen.x, 0, jannen.z + 17);
-    home.userData.noDrape = true;
-    tag(home, 'homePlate');
-    scene.add(home);
-    for (const side of [-1, 1]) {
-      const dugout = new THREE.Mesh(new THREE.BoxGeometry(11, 3.4, 3), mat('#1b3a6b'));
-      dugout.position.set(jannen.x + side * 17, 1.0, jannen.z + 13);
-      tag(dugout, 'dugout');
-      dugout.rotation.y = side * 0.7;
-      dugout.castShadow = true;
-      scene.add(dugout);
-    }
+    // 90 ft basepaths; mound/diamond centre at the official place point.
+    addDiamond(scene, jannen, 27.43, 80, 270, 'Jannen Field');
+    addDugout(scene, 18, 168, 0, 11); // north dugout, faces south
+    addDugout(scene, -30, 205, Math.PI / 2, 11); // west dugout, faces east
+  }
+  const softball = place('Softball Field');
+  if (softball) {
+    // 60 ft basepaths, same NW-home orientation as Jannen.
+    addDiamond(scene, softball, 18.29, 38, 355, 'SportONE/Parkview Softball Field');
+    addDugout(scene, 8, 296, 0, 9);
+    addDugout(scene, -32, 320, Math.PI / 2, 9);
   }
   const fountain = CAMPUS_FEATURES.find((f) => f.kind === 'fountain');
   if (fountain) {
-    // Red-brick allée through the quad, partly cleared of snow.
-    addDrapedPlane(scene, 150, 6.5, fountain.x + 6, fountain.z,
-      mat('#b06a5a', { roughness: 1, side: THREE.DoubleSide }), 0.035, 0, 'allee');
+    // Brick quad walk on the real north-south footway past the fountain
+    // (x ~389), in two runs clear of the basin. The old 150 m east-west
+    // allée ran through Forman Hall (32% of it inside the building).
+    const brickMat = mat('#b06a5a', { roughness: 1, side: THREE.DoubleSide });
+    addDrapedPlane(scene, 4, 28, fountain.x + 0.3, fountain.z - 21.6,
+      brickMat, 0.035, 0, 'allee');
+    addDrapedPlane(scene, 4, 11, fountain.x + 0.3, fountain.z + 12.9,
+      brickMat, 0.035, 0, 'allee');
     const flagColors = ['#16294d', '#e8c766', '#ffffff'];
     flagColors.forEach((color, i) => {
       const x = fountain.x - 13 + i * 6.5;
+      const z = fountain.z - 9;
       const flagGroup = new THREE.Group();
       const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.13, 11.6, 7),
         mat('#8b979c', { metalness: 0.5, roughness: 0.45 }));
       pole.position.y = 5.2;
       flagGroup.add(pole);
-      const flag = new THREE.Mesh(new THREE.PlaneGeometry(3.1, 1.85),
+      const finial = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 8),
+        mat('#e8c766', { metalness: 0.6, roughness: 0.35 }));
+      finial.position.y = 11.15;
+      flagGroup.add(finial);
+      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.7, 0.5, 10),
+        mat('#9aa5a2'));
+      base.position.y = 0.25;
+      flagGroup.add(base);
+      const flag = new THREE.Mesh(new THREE.PlaneGeometry(3.1, 1.85, 6, 1),
         mat(color, { side: THREE.DoubleSide, roughness: 0.85 }));
+      {
+        const pos = flag.geometry.attributes.position;
+        for (let v = 0; v < pos.count; v += 1) {
+          pos.setZ(v, Math.sin((pos.getX(v) + 1.55) * 1.6) * 0.14);
+        }
+        flag.geometry.computeVertexNormals();
+      }
       flag.position.set(1.6, 9.9, 0);
       flagGroup.add(flag);
-      flagGroup.position.set(x, heightAt(x, fountain.z - 9), fountain.z - 9);
+      flagGroup.position.set(x, heightAt(x, z), z);
       flagGroup.userData.noDrape = true;
       tag(flagGroup, 'flagPole');
       scene.add(flagGroup);
+      addCollider(x, z, 0.45);
     });
   }
   const taylor = place('Taylor Hall');
@@ -1725,7 +2514,7 @@ function addMapFeatures(scene) {
     const belfry = new THREE.Mesh(new THREE.BoxGeometry(3.7, 2.6, 3.7), mat('#ece3cf'));
     belfry.position.y = 8.7;
     tower.add(belfry);
-    const spire = new THREE.Mesh(new THREE.ConeGeometry(3.1, 5.4, 4), mat('#7a9a8a', { flatShading: true }));
+    const spire = new THREE.Mesh(new THREE.ConeGeometry(3.1, 5.4, 4), mat('#8fa998', { flatShading: true }));
     spire.rotation.y = Math.PI / 4;
     spire.position.y = 12.7;
     spire.castShadow = true;
@@ -1741,9 +2530,10 @@ function addMapFeatures(scene) {
   }
   const uc = place('James University Center');
   if (uc) {
-    // Dark teal-green sloped roof section on the west side, as drawn.
-    const teal = new THREE.Mesh(new THREE.BoxGeometry(38, 1.1, 62), mat('#2f6b5e', { roughness: 0.8 }));
-    teal.position.set(uc.x - 30, buildingTopY('James University Center') + 0.75, uc.z);
+    // Teal roof section on the west side, kept inside the footprint
+    // (x 78-112; footprint west wall x 76.5; the old slab overhung 11.5 m).
+    const teal = new THREE.Mesh(new THREE.BoxGeometry(34, 1.1, 62), mat('#3d7a6a', { roughness: 0.8 }));
+    teal.position.set(uc.x - 19, buildingTopY('James University Center') + 0.75, uc.z);
     teal.rotation.z = 0.04;
     teal.userData.noDrape = true;
     tag(teal, 'tealRoof');
@@ -1752,6 +2542,8 @@ function addMapFeatures(scene) {
   }
   const stadium = place('Fred Zollner Athletic Stadium');
   if (stadium) {
+    // Scoreboard beyond the SE end zone on the field's NW-SE axis
+    // (centre 55.05,37.13 + axis*72), facing back NW over the field.
     const board = new THREE.Group();
     for (const dx of [-3.4, 3.4]) {
       const post = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.28, 9.8, 8), mat('#39444a'));
@@ -1765,15 +2557,13 @@ function addMapFeatures(scene) {
     const text = makeLabel('TRINE THUNDER', '#e8c766', 10.5);
     text.position.set(0, 11.5, 0.55);
     board.add(text);
-    board.position.set(stadium.x - 44, 0, stadium.z + 44);
-    board.rotation.y = Math.PI / 4;
-    board.position.y = terrainRange([
-      [board.position.x - 2.4, board.position.z + 2.4],
-      [board.position.x + 2.4, board.position.z - 2.4],
-    ]).min - 0.05;
+    board.position.set(106, 0, 88);
+    board.rotation.y = -Math.PI * 0.75;
+    board.position.y = terrainRange([[102, 92], [110, 84]]).min - 0.05;
     board.userData.noDrape = true;
     tag(board, 'scoreboard');
     scene.add(board);
+    addCollider(106, 88, 1.2);
   }
 }
 
@@ -1796,10 +2586,10 @@ function stringLights(scene, from, to, sag = 1.6, bulbs = 14) {
   tag(line, 'stringLights');
   scene.add(line);
   const bulbGeo = new THREE.SphereGeometry(0.14, 8, 8);
-  const colors = ['#ffd66b', '#ec6e62', '#7bbbd0', '#9be15d'];
+  const colors = ['#f2d98c', '#ec6e62', '#7bbbd0', '#7fb069'];
   points.slice(1, -1).forEach((p, i) => {
     const bulb = new THREE.Mesh(bulbGeo,
-      mat(colors[i % 4], { emissive: colors[i % 4], emissiveIntensity: 0.9 }));
+      mat(colors[i % 4], { emissive: colors[i % 4], emissiveIntensity: 0.55 }));
     bulb.position.copy(p).y -= 0.22;
     bulb.userData.noDrape = true;
     tag(bulb, 'stringLightBulb');
@@ -1812,8 +2602,8 @@ function addLandmarks(scene) {
   const white = mat('#f2f3ee', { roughness: 0.55 });
   const navy = mat('#16294d');
 
-  // White cable-stayed pedestrian bridge over Thunder Avenue at the James
-  // University Center, with its circular T sign and Christmas string lights.
+  // White cable-stayed pedestrian bridge (Ryan Skywalk) over Thunder Drive
+  // at the James University Center, circular T signs and string lights.
   const uc = place('James University Center');
   if (uc) {
     const bridge = new THREE.Group();
@@ -1833,19 +2623,49 @@ function addLandmarks(scene) {
     const cableMat = new THREE.LineBasicMaterial({ color: '#eef2f0' });
     for (let i = 0; i < 9; i += 1) {
       const z = -40 + i * 10;
-      const geo = new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(0, 29.4, -14), new THREE.Vector3(0, 7.6, z),
-      ]);
-      bridge.add(new THREE.Line(geo, cableMat));
+      for (const x of [-2.4, 2.4]) { // paired stays to both deck edges
+        const geo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 29.4, -14), new THREE.Vector3(x, 7.6, z),
+        ]);
+        bridge.add(new THREE.Line(geo, cableMat));
+      }
     }
-    const sign = makeLabel('T', '#16294d', 7);
-    sign.position.set(3.4, 10.5, -14);
-    bridge.add(sign);
+    // Circular white T signs on both faces of the mast.
+    const tCanvas = document.createElement('canvas');
+    tCanvas.width = 256; tCanvas.height = 256;
+    const tg = tCanvas.getContext('2d');
+    tg.fillStyle = '#f2f3ee';
+    tg.beginPath(); tg.arc(128, 128, 124, 0, Math.PI * 2); tg.fill();
+    tg.strokeStyle = '#16294d'; tg.lineWidth = 10;
+    tg.beginPath(); tg.arc(128, 128, 116, 0, Math.PI * 2); tg.stroke();
+    tg.fillStyle = '#16294d';
+    tg.font = '700 150px Arial'; tg.textAlign = 'center'; tg.textBaseline = 'middle';
+    tg.fillText('T', 128, 136);
+    const tTex = new THREE.CanvasTexture(tCanvas);
+    tTex.colorSpace = THREE.SRGBColorSpace;
+    for (const side of [-1, 1]) {
+      const disc = new THREE.Mesh(new THREE.CircleGeometry(1.6, 28),
+        new THREE.MeshStandardMaterial({ map: tTex, transparent: true, side: THREE.DoubleSide, roughness: 0.6 }));
+      disc.position.set(side * 2.9, 10.5, -14);
+      disc.rotation.y = side * Math.PI / 2;
+      bridge.add(disc);
+    }
+    // Landing towers where the deck meets the buildings at both ends.
+    for (const z of [-40, 40]) {
+      const tower = new THREE.Mesh(new THREE.BoxGeometry(6.4, 7.4, 6), white);
+      tower.position.set(0, 3.6, z);
+      tower.castShadow = true;
+      bridge.add(tower);
+      const door = new THREE.Mesh(new THREE.BoxGeometry(2.2, 3.2, 0.25), mat('#2c3e47'));
+      door.position.set(0, 1.6, z + (z < 0 ? 3.05 : -3.05));
+      bridge.add(door);
+    }
     const bridgeY = heightAt(uc.x + 8, uc.z + 58) - 0.1;
     bridge.position.set(uc.x + 8, bridgeY, uc.z + 72);
     bridge.userData.noDrape = true;
     tag(bridge, 'bridge');
     scene.add(bridge);
+    addCollider(uc.x + 8, uc.z + 58, 0.8); // mast in the Thunder Drive median
     stringLights(scene,
       new THREE.Vector3(uc.x + 5.6, bridgeY + 8.6, uc.z + 32),
       new THREE.Vector3(uc.x + 5.6, bridgeY + 8.6, uc.z + 112), 2.2, 22);
@@ -1918,58 +2738,145 @@ function addLandmarks(scene) {
         new THREE.Vector3(furth.x - 8.4 + i * 5.6, porticoY + 10.8, furth.z + 17.8),
         new THREE.Vector3(furth.x - 2.8 + i * 5.6, porticoY + 10.8, furth.z + 17.8), 1.1, 9);
     }
+    // Statue on a stone plinth east of the portico steps (the centreline
+    // lawn is only ~4 m deep before the Maumee carriageway edge).
+    const statue = new THREE.Group();
+    const plinth = new THREE.Mesh(new THREE.BoxGeometry(1.3, 1.15, 1.3), mat('#9aa5a2'));
+    plinth.position.y = 0.57;
+    plinth.castShadow = true;
+    statue.add(plinth);
+    const bronze = mat('#5a4632', { metalness: 0.45, roughness: 0.5 });
+    const robe = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.62, 1.9, 10), bronze);
+    robe.position.y = 2.1;
+    robe.castShadow = true;
+    statue.add(robe);
+    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.36, 0.85, 10), bronze);
+    torso.position.y = 3.35;
+    statue.add(torso);
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.27, 12, 10), bronze);
+    head.position.y = 4.05;
+    statue.add(head);
+    const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.12, 1.15, 8), bronze);
+    arm.position.set(0.55, 3.35, 0.15);
+    arm.rotation.z = -0.85;
+    statue.add(arm);
+    const statueSnow = new THREE.Mesh(new THREE.SphereGeometry(0.3, 10, 6), mat('#edf2f7'));
+    statueSnow.scale.set(1, 0.35, 1);
+    statueSnow.position.y = 4.3;
+    statue.add(statueSnow);
+    statue.position.set(furth.x + 13.8, heightAt(furth.x + 13.8, furth.z + 17.9) - 0.03, furth.z + 17.9);
+    statue.userData.noDrape = true;
+    tag(statue, 'furthStatue');
+    scene.add(statue);
+    addCollider(furth.x + 13.8, furth.z + 17.9, 0.85);
   }
 
-  // Zollner Stadium: navy end zones with THUNDER, stands, floodlights, fence.
+  // Zollner Stadium on its real NW-SE axis. Verified from the pitch
+  // polygon [[76.9,92.6],[111.2,58.2],[33.2,-18.4],[-1.1,16.1]]: centre
+  // (55.05, 37.13), long axis U=(0.707,0.707) toward the SE end (end-edge
+  // centres (94.1,75.4) SE and (16.1,-1.2) NW, 109.3 m apart), sideline
+  // axis V=(0.707,-0.707) toward the NE main-stand side, width 48.5 m.
+  // The old frame was transposed: end zones on the sidelines, stands
+  // beyond the end zones.
   const stadium = place('Fred Zollner Athletic Stadium');
   if (stadium) {
+    const C = [55.05, 37.13];
+    const U = [Math.SQRT1_2, Math.SQRT1_2];
+    const V = [Math.SQRT1_2, -Math.SQRT1_2];
+    const at = (a, b) => [C[0] + U[0] * a + V[0] * b, C[1] + U[1] * a + V[1] * b];
+    const endZoneMat = mat('#1b3a6b', { roughness: 0.95, side: THREE.DoubleSide });
+    const wordCanvas = document.createElement('canvas');
+    wordCanvas.width = 1024; wordCanvas.height = 192;
+    const wg = wordCanvas.getContext('2d');
+    wg.clearRect(0, 0, 1024, 192);
+    wg.fillStyle = '#ffffff';
+    wg.font = '700 132px Arial';
+    wg.textAlign = 'center'; wg.textBaseline = 'middle';
+    wg.fillText('T H U N D E R', 512, 100);
+    const wordTex = new THREE.CanvasTexture(wordCanvas);
+    wordTex.colorSpace = THREE.SRGBColorSpace;
+    wordTex.anisotropy = 8;
+    const endZones = [];
     for (const side of [-1, 1]) {
-      addDrapedPlane(scene, 44, 11, stadium.x + side * 26, stadium.z - side * 26,
-        navy, 0.07, 0.72, 'endzone');
-      const word = makeLabel('THUNDER', '#ffffff', 26);
-      word.position.set(stadium.x + side * 26, 2.2, stadium.z - side * 26);
-      scene.add(word);
-      const standCx = stadium.x + side * 23; const standCz = stadium.z + side * 23;
-      const axisX = Math.cos(0.72); const axisZ = -Math.sin(0.72);
-      const standRange = terrainRange([
-        [standCx - axisX * 39, standCz - axisZ * 39],
-        [standCx + axisX * 39, standCz + axisZ * 39],
-      ]);
+      // 10-yard end zones: centres 50.1 m from midfield along U.
+      const [ex, ez] = at(side * 50.1, 0);
+      endZones.push([ex, ez]);
+      addDrapedPlane(scene, 44, 9.14, ex, ez, endZoneMat, 0.07, Math.PI / 4, 'endzone');
+      // THUNDER painted on the turf (draped plane, readable from midfield).
+      const wordMat = new THREE.MeshStandardMaterial({
+        map: wordTex, transparent: true, roughness: 0.95, side: THREE.DoubleSide,
+      });
+      addDrapedPlane(scene, 36, 6.8, ex, ez, wordMat, 0.085,
+        side > 0 ? Math.PI / 4 + Math.PI : Math.PI / 4, 'endzoneWord');
+    }
+    if (PLACEMENT) {
+      PLACEMENT.stadium = { centre: C, axisU: U, axisV: V, endZones };
+    }
+    for (const side of [-1, 1]) {
+      // Sideline stands: NE main stand (side +1) taller than SW.
+      const [standCx, standCz] = at(0, side * 32);
+      const [ax1, az1] = at(-39, side * 32);
+      const [ax2, az2] = at(39, side * 32);
+      const standRange = terrainRange([[ax1, az1], [ax2, az2]]);
       const standH = (side > 0 ? 6.5 : 4) + (standRange.max - standRange.min);
-      const stand = new THREE.Mesh(new THREE.BoxGeometry(78, standH, 6), mat('#2e5fa3'));
-      stand.rotation.y = 0.72;
+      const stand = new THREE.Mesh(new THREE.BoxGeometry(78, standH, 6), mat('#33597f'));
+      stand.rotation.y = -Math.PI / 4; // local X along U
       stand.position.set(standCx, standRange.min - 0.1 + standH / 2, standCz);
       stand.userData.noDrape = true;
       tag(stand, 'stadiumStand');
       stand.castShadow = true;
       scene.add(stand);
       for (let row = 0; row < 5; row += 1) {
-        const bench = new THREE.Mesh(new THREE.BoxGeometry(76, 0.35, 1.1), mat('#aeb8ba'));
-        bench.rotation.y = 0.72;
-        bench.position.set(
-          stadium.x + side * (19.5 + row * 1.15),
-          standRange.min - 0.1 + 1 + row * 1.05,
-          stadium.z + side * (19.5 + row * 1.15),
-        );
-        bench.userData.noDrape = true;
-        tag(bench, 'stadiumBench');
-        scene.add(bench);
+        for (const segT of [-28.5, -9.5, 9.5, 28.5]) { // aisle gaps
+          const [bx, bz] = at(segT, side * (26.2 + row * 1.3));
+          const bench = new THREE.Mesh(new THREE.BoxGeometry(17, 0.35, 1.1), mat('#aeb8ba'));
+          bench.rotation.y = -Math.PI / 4;
+          bench.position.set(bx, standRange.min - 0.1 + 1 + row * 1.05, bz);
+          bench.userData.noDrape = true;
+          tag(bench, 'stadiumBench');
+          scene.add(bench);
+        }
       }
+      addCollider(standCx, standCz, 3.2);
     }
-    for (const [dx, dz] of [[-40, -40], [40, -40], [-40, 40], [40, 40]]) {
-      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.4, 24, 8), mat('#39444a'));
-      pole.position.set(stadium.x + dx, 12, stadium.z + dz);
-      scene.add(pole);
-      const head = new THREE.Mesh(new THREE.BoxGeometry(4.6, 1.9, 0.5),
-        mat('#fff3cf', { emissive: '#c9a24d', emissiveIntensity: 0.85 }));
-      head.position.set(stadium.x + dx, 24.6, stadium.z + dz);
-      head.lookAt(stadium.x, 18, stadium.z);
-      scene.add(head);
+    // Press box on the NE main stand.
+    {
+      const [px, pz] = at(0, 33.5);
+      const press = new THREE.Mesh(new THREE.BoxGeometry(16, 3.2, 4.5),
+        mat('#39444a', { roughness: 0.6 }));
+      press.rotation.y = -Math.PI / 4;
+      press.position.set(px, heightAt(px, pz) + 8.6, pz);
+      press.userData.noDrape = true;
+      tag(press, 'pressBox');
+      press.castShadow = true;
+      scene.add(press);
+    }
+    // Floodlights at the four field corners, grounded, toned emissive.
+    for (const a of [-58, 58]) {
+      for (const b of [-30, 30]) {
+        const [fx, fz] = at(a, b);
+        const gy = heightAt(fx, fz);
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.4, 24, 8), mat('#39444a'));
+        pole.position.set(fx, gy + 12, fz);
+        pole.userData.noDrape = true;
+        tag(pole, 'floodlightPole');
+        scene.add(pole);
+        const head = new THREE.Mesh(new THREE.BoxGeometry(4.6, 1.9, 0.5),
+          mat('#fff3cf', { emissive: '#c9a24d', emissiveIntensity: 0.35 }));
+        head.position.set(fx, gy + 24.6, fz);
+        head.lookAt(C[0], gy + 18, C[1]);
+        head.userData.noDrape = true;
+        tag(head, 'floodlightHead');
+        scene.add(head);
+        addCollider(fx, fz, 0.6);
+      }
     }
   }
 
-  // Barrel roofs: Thunder Ice Arena (beige) and ARC/Thunderdome (cream).
-  for (const [name, color] of [['Thunder Ice Arena', '#cfc4ae'], ['Athletic and Recreation Center', '#e3ddcb']]) {
+  // Barrel roofs: Thunder Ice Arena pale blue-grey (matching its flat cap
+  // override; the old beige barrel contradicted it) and ARC white, sized
+  // from the split ARC footprint so it no longer overhangs 16 m south.
+  for (const [name, color] of [['Thunder Ice Arena', '#b9cbd6'], ['Athletic and Recreation Center', '#f4f4f0']]) {
     const p = place(name);
     if (!p) continue;
     const radius = Math.min(30, Math.min(p.w, p.d) * 0.5);
@@ -1985,31 +2892,82 @@ function addLandmarks(scene) {
     barrel.castShadow = true;
     scene.add(barrel);
   }
+  // Thunder Dome: open-sided barrel shell on posts over the practice
+  // pitch (a structure at last, without walling off the field or the
+  // guard patrol that crosses its north side).
+  const dome = place('Thunder Dome');
+  if (dome) {
+    const gy = heightAt(dome.x, dome.z);
+    const shell = new THREE.Mesh(
+      new THREE.CylinderGeometry(26, 26, 64, 24, 1, true, 0, Math.PI),
+      mat('#e3ddcb', { roughness: 0.7, side: THREE.DoubleSide }),
+    );
+    shell.rotation.z = Math.PI / 2;
+    shell.position.set(dome.x, gy + 1.5, dome.z);
+    shell.userData.noDrape = true;
+    tag(shell, 'thunderDome');
+    shell.castShadow = true;
+    scene.add(shell);
+    for (const dx of [-30, -10, 10, 30]) {
+      for (const dz of [-24.5, 24.5]) {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 7, 8),
+          mat('#39444a', { metalness: 0.45, roughness: 0.55 }));
+        post.position.set(dome.x + dx, heightAt(dome.x + dx, dome.z + dz) + 3.2, dome.z + dz);
+        post.userData.noDrape = true;
+        tag(post, 'thunderDomePost');
+        scene.add(post);
+        addCollider(dome.x + dx, dome.z + dz, 0.55);
+      }
+    }
+    const domeSign = makeLabel('THUNDER DOME', '#e8c766', 14);
+    domeSign.position.set(dome.x, gy + 15.5, dome.z - 20);
+    scene.add(domeSign);
+  }
 
   // Quad fountain, water tower, decorated quad trees.
   for (const feature of CAMPUS_FEATURES) {
     if (feature.kind === 'fountain') {
+      // Frozen for Christmas: ice disc + snow in the basin, no liquid jet
+      // (the ponds are frozen; the fountain was the only open water).
+      const fgy = heightAt(feature.x, feature.z);
       const basin = new THREE.Mesh(new THREE.CylinderGeometry(6, 6.6, 1.9, 22), mat('#9aa5a2'));
-      basin.position.set(feature.x, 0.15, feature.z);
+      basin.position.set(feature.x, fgy + 0.15, feature.z);
+      basin.userData.noDrape = true;
       tag(basin, 'fountainBasin');
       scene.add(basin);
       addCollider(feature.x, feature.z, 7.0);
-      const water = new THREE.Mesh(new THREE.CylinderGeometry(5.5, 5.5, 0.3, 22),
-        mat('#6fa3b5', { roughness: 0.18, metalness: 0.12 }));
-      water.position.set(feature.x, 1.15, feature.z);
-      scene.add(water);
-      const jet = new THREE.Mesh(new THREE.ConeGeometry(1.1, 4.6, 10),
-        mat('#cfe6ee', { transparent: true, opacity: 0.72 }));
-      jet.position.set(feature.x, 3.4, feature.z);
-      scene.add(jet);
+      const ice = new THREE.Mesh(new THREE.CylinderGeometry(5.5, 5.5, 0.3, 22),
+        mat('#cfe6ee', { roughness: 0.35, metalness: 0.02 }));
+      ice.position.set(feature.x, fgy + 1.15, feature.z);
+      ice.userData.noDrape = true;
+      tag(ice, 'fountainIce');
+      scene.add(ice);
+      for (let k = 0; k < 5; k += 1) {
+        const a = k * 1.35 + 0.4;
+        const snowPatch = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.7, 0.16, 12),
+          mat('#edf2f7', { roughness: 0.95 }));
+        snowPatch.position.set(
+          feature.x + Math.cos(a) * 3.1, fgy + 1.34, feature.z + Math.sin(a) * 3.1,
+        );
+        snowPatch.userData.noDrape = true;
+        tag(snowPatch, 'fountainSnow');
+        scene.add(snowPatch);
+      }
       addTree(scene, feature.x - 16, feature.z + 12, 2.0, true);
       addTree(scene, feature.x + 16, feature.z + 12, 1.8, true);
     }
     if (feature.kind === 'water_tower') {
       const tower = new THREE.Group();
-      for (const [dx, dz] of [[-4.5, -4.5], [4.5, -4.5], [-4.5, 4.5], [4.5, 4.5]]) {
-        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 35.5, 7), mat('#8b979c'));
-        leg.position.set(dx, 16.25, dz);
+      for (const [dx, dz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+        // White tapered legs: +-5.2 m at the base, +-3.2 m at the tank.
+        const from = new THREE.Vector3(dx * 5.2, -1.5, dz * 5.2);
+        const to = new THREE.Vector3(dx * 3.2, 34, dz * 3.2);
+        const dir = to.clone().sub(from);
+        const leg = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.4, 0.45, dir.length(), 7), mat('#eef0ea'),
+        );
+        leg.position.copy(from).add(to).multiplyScalar(0.5);
+        leg.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
         tower.add(leg);
       }
       const tank = new THREE.Mesh(new THREE.CylinderGeometry(9, 7.4, 11, 20), white);
@@ -2019,9 +2977,35 @@ function addLandmarks(scene) {
       const capTop = new THREE.Mesh(new THREE.ConeGeometry(9.3, 3.6, 20), white);
       capTop.position.y = 46.8;
       tower.add(capTop);
-      const tSign = makeLabel('T', '#16294d', 8.5);
-      tSign.position.set(0, 39.5, 9.4);
-      tower.add(tSign);
+      // Tank lettering on all four faces (TRINE south/east, ANGOLA
+      // north/west), replacing the single south T plaque.
+      const lettering = (word) => {
+        const c = document.createElement('canvas');
+        c.width = 1024; c.height = 256;
+        const g = c.getContext('2d');
+        g.clearRect(0, 0, 1024, 256);
+        g.fillStyle = '#16294d';
+        g.font = '700 170px Arial';
+        g.textAlign = 'center'; g.textBaseline = 'middle';
+        g.fillText(word.split('').join(' '), 512, 134);
+        const tex = new THREE.CanvasTexture(c);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = 8;
+        return new THREE.MeshStandardMaterial({
+          map: tex, transparent: true, roughness: 0.7, side: THREE.DoubleSide,
+        });
+      };
+      const trineMat = lettering('TRINE');
+      const angolaMat = lettering('ANGOLA');
+      for (const [matWord, x, z, rotY] of [
+        [trineMat, 0, 8.35, 0], [trineMat, 8.35, 0, Math.PI / 2],
+        [angolaMat, 0, -8.35, Math.PI], [angolaMat, -8.35, 0, -Math.PI / 2],
+      ]) {
+        const sign = new THREE.Mesh(new THREE.PlaneGeometry(13, 3.25), matWord);
+        sign.position.set(x, 40.2, z);
+        sign.rotation.y = rotY;
+        tower.add(sign);
+      }
       tower.position.set(feature.x, terrainRange([
         [feature.x - 4.5, feature.z - 4.5], [feature.x + 4.5, feature.z - 4.5],
         [feature.x - 4.5, feature.z + 4.5], [feature.x + 4.5, feature.z + 4.5],
@@ -2036,25 +3020,47 @@ function addLandmarks(scene) {
   const hedgeMat = mat('#33523c', { flatShading: true });
   let hedgeCount = 0;
   for (const road of CAMPUS_ROADS) {
-    if (road.cls !== 'footway' || hedgeCount > 90) continue;
+    if (road.cls !== 'footway' || hedgeCount > 64) continue;
     const [ax, az] = road.points[0];
     if (Math.hypot(ax - 330, az + 190) > 190) continue;
-    for (let i = 1; i < road.points.length && hedgeCount <= 90; i += 1) {
+    for (let i = 1; i < road.points.length && hedgeCount <= 64; i += 1) {
       const [x0, z0] = road.points[i - 1]; const [x1, z1] = road.points[i];
       const len = Math.hypot(x1 - x0, z1 - z0);
       if (len < 14) continue;
       const angle = Math.atan2(x1 - x0, z1 - z0);
-      const hx = (x0 + x1) / 2 + Math.cos(angle) * 2.2;
-      const hz = (z0 + z1) / 2 - Math.sin(angle) * 2.2;
-      if (inAnyBuilding(hx, hz) || roadEdgeDistance(hx, hz) < 0) continue;
+      // Both sides of the path where clearance allows (was one-sided).
+      for (const sideSign of [1, -1]) {
+      const hx = (x0 + x1) / 2 + Math.cos(angle) * 3.6 * sideSign;
+      const hz = (z0 + z1) / 2 - Math.sin(angle) * 3.6 * sideSign;
       const hedgeLen = Math.min(len, 26);
+      // Whole hedge must clear every road/pavement, not just its centre.
+      let hedgeClear = !inAnyBuilding(hx, hz);
+      for (let s = -0.5; s <= 0.51 && hedgeClear; s += 0.125) {
+        const px = hx + Math.sin(angle) * hedgeLen * s;
+        const pz = hz + Math.cos(angle) * hedgeLen * s;
+        if (inAnyBuilding(px, pz) || roadEdgeDistance(px, pz) < 1.2) hedgeClear = false;
+      }
+      if (!hedgeClear) continue;
       const hedgeRange = terrainRange([
         [hx - Math.sin(angle) * hedgeLen / 2, hz - Math.cos(angle) * hedgeLen / 2],
         [hx + Math.sin(angle) * hedgeLen / 2, hz + Math.cos(angle) * hedgeLen / 2],
       ]);
-      const hedgeH = 1.05 + (hedgeRange.max - hedgeRange.min);
-      const hedge = new THREE.Mesh(new THREE.BoxGeometry(1.1, hedgeH, hedgeLen), hedgeMat);
-      hedge.position.set(hx, hedgeRange.min - 0.05 + hedgeH / 2, hz);
+      const hedgeH = 0.72 + (hedgeRange.max - hedgeRange.min);
+      const hedge = new THREE.Group();
+      const blobs = Math.max(3, Math.round(hedgeLen / 1.6));
+      for (let b = 0; b < blobs; b += 1) {
+        const t = blobs === 1 ? 0 : b / (blobs - 1) - 0.5;
+        const blob = new THREE.Mesh(new THREE.SphereGeometry(0.62, 10, 8), hedgeMat);
+        blob.scale.set(1, 0.72, 1.35);
+        blob.position.set(0, 0, t * hedgeLen);
+        blob.castShadow = true;
+        hedge.add(blob);
+        const snow = new THREE.Mesh(new THREE.SphereGeometry(0.5, 10, 6), mat('#edf2f7'));
+        snow.scale.set(0.9, 0.28, 1.2);
+        snow.position.set(0, 0.42, t * hedgeLen);
+        hedge.add(snow);
+      }
+      hedge.position.set(hx, hedgeRange.min + 0.38, hz);
       hedge.rotation.y = angle;
       hedge.userData.noDrape = true;
       tag(hedge, 'hedge');
@@ -2062,9 +3068,10 @@ function addLandmarks(scene) {
       scene.add(hedge);
       for (let s = -0.4; s <= 0.41; s += 0.2) {
         addCollider(hedge.position.x + Math.sin(angle) * Math.min(len, 26) * s,
-          hedge.position.z + Math.cos(angle) * Math.min(len, 26) * s, 0.85);
+          hedge.position.z + Math.cos(angle) * Math.min(len, 26) * s, 0.55);
       }
       hedgeCount += 1;
+      }
     }
   }
   const quad = place('Forman Hall');
@@ -2090,6 +3097,146 @@ function addLandmarks(scene) {
     tag(snowman, 'snowman');
     scene.add(snowman);
     addCollider(quad.x - 24, quad.z + 34, 1.3);
+  }
+
+  // Railway level crossings: deck panels flush with the road, crossbucks
+  // and flashing-light posts on both approaches (guarded off carriageway).
+  const railCrossings = [
+    { x: 190.3, z: -49.3, roadWidth: 9, gates: false }, // Thunder Drive
+    { x: 275.5, z: -407.1, roadWidth: 15, gates: true }, // West Maumee
+    { x: 189.1, z: -43.8, roadWidth: 2.6, gates: false }, // footway
+    { x: 216.5, z: -158.5, roadWidth: 2.6, gates: false }, // footway
+  ];
+  for (const crossing of railCrossings) {
+    let railAngle = 0; let railBest = Infinity;
+    for (const road of CAMPUS_ROADS.filter((r) => r.subtype === 'rail')) {
+      for (let i = 1; i < road.points.length; i += 1) {
+        const [ax, az] = road.points[i - 1]; const [bx, bz] = road.points[i];
+        const mx = (ax + bx) / 2; const mz = (az + bz) / 2;
+        const d = Math.hypot(mx - crossing.x, mz - crossing.z);
+        if (d < railBest) { railBest = d; railAngle = Math.atan2(bx - ax, bz - az); }
+      }
+    }
+    const gy = heightAt(crossing.x, crossing.z);
+    const deck = new THREE.Mesh(
+      new THREE.BoxGeometry(5.4, 0.14, crossing.roadWidth + 2.5), mat('#6b5a48'),
+    );
+    deck.position.set(crossing.x, gy + 0.1, crossing.z);
+    deck.rotation.y = railAngle;
+    deck.userData.noDrape = true;
+    tag(deck, 'railCrossingDeck');
+    scene.add(deck);
+    const railDir = [Math.sin(railAngle), Math.cos(railAngle)];
+    const railPerp = [Math.cos(railAngle), -Math.sin(railAngle)];
+    for (const along of [-1, 1]) {
+      for (const side of [-1, 1]) {
+        const px = crossing.x + railDir[0] * along * (crossing.roadWidth / 2 + 2.2)
+          + railPerp[0] * side * 3.4;
+        const pz = crossing.z + railDir[1] * along * (crossing.roadWidth / 2 + 2.2)
+          + railPerp[1] * side * 3.4;
+        if (inAnyBuilding(px, pz) || roadEdgeDistance(px, pz) < 0.25) continue;
+        const post = new THREE.Group();
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.11, 3.6, 7),
+          mat('#5c666b', { metalness: 0.5, roughness: 0.5 }));
+        pole.position.y = 1.8;
+        post.add(pole);
+        for (const tilt of [-0.62, 0.62]) {
+          const blade = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.26, 0.05),
+            mat('#f2f3ee'));
+          blade.position.y = 3.35;
+          blade.rotation.z = tilt;
+          post.add(blade);
+        }
+        for (const lx of [-0.32, 0.32]) {
+          const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.17, 8, 8),
+            mat('#c23b47', { emissive: '#7f1d1d', emissiveIntensity: 0.35 }));
+          lamp.position.set(lx, 2.72, 0.12);
+          post.add(lamp);
+        }
+        if (crossing.gates && along > 0 && side > 0) {
+          const arm = new THREE.Mesh(new THREE.BoxGeometry(6.5, 0.16, 0.16),
+            mat('#e8e6da'));
+          arm.position.set(-3.1, 2.5, 0);
+          arm.rotation.z = 0.5; // raised
+          post.add(arm);
+        }
+        post.position.set(px, heightAt(px, pz) - 0.04, pz);
+        post.rotation.y = railAngle;
+        post.userData.noDrape = true;
+        tag(post, 'railCrossbuck');
+        scene.add(post);
+        addCollider(px, pz, 0.35);
+        if (PLACEMENT) PLACEMENT.railCrossings.push([px, pz]);
+      }
+    }
+  }
+
+  // Reiners courtyard flag pole (courtyard centre, clear of the service
+  // drive by 3.4 m) with base ring and navy flag.
+  {
+    const fx = -74; const fz = 32;
+    const group = new THREE.Group();
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.13, 11.6, 7),
+      mat('#8b979c', { metalness: 0.5, roughness: 0.45 }));
+    pole.position.y = 5.2;
+    group.add(pole);
+    const finial = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 8),
+      mat('#e8c766', { metalness: 0.6, roughness: 0.35 }));
+    finial.position.y = 11.15;
+    group.add(finial);
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.05, 0.45, 12),
+      mat('#9aa5a2'));
+    base.position.y = 0.22;
+    group.add(base);
+    const flag = new THREE.Mesh(new THREE.PlaneGeometry(3.1, 1.85, 6, 1),
+      mat('#16294d', { side: THREE.DoubleSide, roughness: 0.85 }));
+    {
+      const pos = flag.geometry.attributes.position;
+      for (let v = 0; v < pos.count; v += 1) {
+        pos.setZ(v, Math.sin((pos.getX(v) + 1.55) * 1.6) * 0.14);
+      }
+      flag.geometry.computeVertexNormals();
+    }
+    flag.position.set(1.6, 9.9, 0);
+    group.add(flag);
+    group.position.set(fx, heightAt(fx, fz) - 0.03, fz);
+    group.userData.noDrape = true;
+    tag(group, 'reinersFlag');
+    scene.add(group);
+    addCollider(fx, fz, 0.6);
+  }
+
+  // University Avenue loop island: low planting + flag pole on the median
+  // sliver between the carriageways (each shrub guarded off pavement).
+  {
+    for (let z = -240; z >= -282; z -= 7) {
+      const x = 385.8;
+      if (roadEdgeDistance(x, z) < 0.55 || inAnyBuilding(x, z)) continue;
+      const shrub = new THREE.Mesh(new THREE.SphereGeometry(0.62, 9, 7),
+        mat('#33523c', { flatShading: true }));
+      shrub.scale.set(1, 0.72, 1.3);
+      shrub.position.set(x, heightAt(x, z) + 0.42, z);
+      shrub.userData.noDrape = true;
+      tag(shrub, 'roundaboutShrub');
+      scene.add(shrub);
+      const snow = new THREE.Mesh(new THREE.SphereGeometry(0.5, 9, 6), mat('#edf2f7'));
+      snow.scale.set(0.9, 0.28, 1.15);
+      snow.position.set(x, heightAt(x, z) + 0.82, z);
+      snow.userData.noDrape = true;
+      scene.add(snow);
+    }
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.13, 11.6, 7),
+      mat('#8b979c', { metalness: 0.5, roughness: 0.45 }));
+    pole.position.set(385.5, heightAt(385.5, -258) + 5.2, -258);
+    pole.userData.noDrape = true;
+    tag(pole, 'roundaboutFlagPole');
+    scene.add(pole);
+    const flag = new THREE.Mesh(new THREE.PlaneGeometry(3.1, 1.85),
+      mat('#16294d', { side: THREE.DoubleSide, roughness: 0.85 }));
+    flag.position.set(387.1, heightAt(385.5, -258) + 9.9, -258);
+    flag.userData.noDrape = true;
+    scene.add(flag);
+    addCollider(385.5, -258, 0.45);
   }
 }
 
@@ -2223,9 +3370,11 @@ function addCampusDetail(scene) {
     const baseY = buildingBaseY(building);
     const height = buildingHeight(building);
     const p = PALETTES[building.cat] || PALETTES[''];
-    const roofOverride = ROOF_OVERRIDES.find(([n]) => building.name.includes(n));
+    const roofOverride = roofOverrideFor(building);
     const roofColor = roofOverride ? roofOverride[1] : p.roof;
-    const pitched = roofOverride ? roofOverride[2] === 'pitched' : PITCHED.has(building.cat);
+    const pitched = roofOverride
+      ? roofOverride[2] === 'pitched' || roofOverride[2] === 'gable'
+      : PITCHED.has(building.cat) || (!building.cat && polyArea(building.poly) < 350);
     const glassy = building.name.includes('Best Hall') || building.name.includes('Bock Center')
       || building.name.includes('Steel Dynamics Inc. Center');
     const cx = building.poly.reduce((n, q) => n + q[0], 0) / building.poly.length;
@@ -2248,26 +3397,64 @@ function addCampusDetail(scene) {
       if (pitched) {
         dBox(scene, 'roofGutters', mx + nx * 0.34, baseY + height + 0.04, mz + nz * 0.34,
           0.24, 0.24, len, yaw, '#4c5458', 'metal');
+        // Snow resting on the cornice behind the gutter.
+        dBox(scene, 'corniceSnow', mx + nx * 0.02, baseY + height + 0.06, mz + nz * 0.02,
+          0.5, 0.1, len, yaw, '#edf2f7');
       } else {
         dBox(scene, 'roofParapet', mx, baseY + height + 0.3, mz,
           0.34, 0.62, len, yaw, roofColor);
+        dBox(scene, 'parapetSnowCaps', mx, baseY + height + 0.66, mz,
+          0.44, 0.1, len, yaw, '#edf2f7');
       }
-      // Raised window units with frames, mullions and sills (lit/unlit mix).
-      if (!glassy && height >= 6.5 && len >= 11) {
-        const n = Math.max(1, Math.floor((len - 4) / 6.5));
+      // Glass facades get vertical mullion fins and floor spandrel bands so
+      // the curtain wall has real depth at player height.
+      if (glassy && len >= 11) {
+        const fins = Math.floor(len / 3.3);
+        for (let k = 1; k < fins; k += 1) {
+          const t = k / fins;
+          dBox(scene, 'glassMullionFins', ax + (bx - ax) * t + nx * 0.16,
+            baseY + height / 2, az + (bz - az) * t + nz * 0.16,
+            0.3, height - 0.8, 0.16, yaw, '#d8dcda', 'metal');
+        }
+        for (let fy = 3.6; fy < height - 0.6; fy += 3.6) {
+          dBox(scene, 'glassSpandrelBands', mx + nx * 0.1, baseY + fy, mz + nz * 0.1,
+            0.18, 0.24, len, yaw, '#c9cfcc', 'metal');
+        }
+      }
+      // Raised window units with frames, mullions and sills (lit/unlit mix),
+      // deepened with a dark reveal, a proud lintel and ground-floor jambs
+      // so each opening reads recessed into the wall, not printed on it.
+      let winN = 0;
+      if (!glassy && height >= 4.2 && len >= 6) {
+        const n = Math.max(1, Math.floor((len - 2.4) / 3.4));
+        winN = n;
         for (let k = 0; k < n; k += 1) {
           const t = (k + 0.5) / n;
           const wx = ax + (bx - ax) * t; const wz = az + (bz - az) * t;
           for (let fy = 3.15, floor = 0; fy < height - 1.15 && floor < 4; fy += 3.6, floor += 1) {
             const px = wx + nx * 0.09; const pz = wz + nz * 0.09;
             if (heightAt(px, pz) > baseY + fy - 1.25) continue; // buried on uphill side
-            const lit = hash01(Math.round(wx), Math.round(wz), floor) < 0.38;
+            const lit = hash01(Math.round(wx), Math.round(wz), floor) < 0.25;
+            if (floor < 2) {
+              dBox(scene, 'windowReveals', wx + nx * 0.035, baseY + fy, wz + nz * 0.035,
+                0.07, 2.34, 1.74, yaw, '#3a3430');
+            }
             dBox(scene, 'windowFrames', px, baseY + fy, pz, 0.12, 2.16, 1.56, yaw, CREAM);
+            dBox(scene, 'windowLintels', wx + nx * 0.17, baseY + fy + 1.24, wz + nz * 0.17,
+              0.36, 0.24, 1.92, yaw, '#e2d7bd');
+            if (floor === 0) {
+              for (const s of [-0.86, 0.86]) {
+                dBox(scene, 'windowJambs',
+                  wx + Math.sin(yaw) * s + nx * 0.13, baseY + fy,
+                  wz + Math.cos(yaw) * s + nz * 0.13,
+                  0.26, 2.34, 0.18, yaw, CREAM);
+              }
+            }
             dBox(scene, lit ? 'windowsLit' : 'windowsUnlit',
               wx + nx * 0.17, baseY + fy, wz + nz * 0.17, 0.1, 1.92, 1.32, yaw,
-              lit ? ['#ffd88a', '#ffc46b', '#ffe9b0'][Math.floor(hash01(wx, wz, 9) * 3)]
+              lit ? ['#e8c98f', '#dfb978', '#f0dcb2'][Math.floor(hash01(wx, wz, 9) * 3)]
                 : ['#2e4552', '#3a5566', '#24363f'][Math.floor(hash01(wx, wz, 7) * 3)],
-              lit ? 'glow' : 'glass');
+              'glass');
             dBox(scene, 'windowMullions', wx + nx * 0.23, baseY + fy, wz + nz * 0.23,
               0.05, 1.92, 0.09, yaw, '#e8e0cc');
             dBox(scene, 'windowMullions', wx + nx * 0.23, baseY + fy, wz + nz * 0.23,
@@ -2277,6 +3464,21 @@ function addCampusDetail(scene) {
           }
         }
       }
+      // Pilaster strips breaking up long facades, kept clear of window
+      // centres so they never cover an opening.
+      if (!glassy && len >= 14 && height >= 5.4) {
+        const bays = Math.floor(len / 13);
+        for (let k = 1; k <= bays; k += 1) {
+          const t = k / (bays + 1);
+          if (winN && Math.abs(((t * winN) % 1) - 0.5) * (len / winN) < 1.7) continue;
+          const px2 = ax + (bx - ax) * t + nx * 0.09;
+          const pz2 = az + (bz - az) * t + nz * 0.09;
+          dBox(scene, 'facadePilasters', px2, baseY + (height - 0.7) / 2, pz2,
+            0.3, height - 0.7, 0.58, yaw, '#e2d7bd');
+          dBox(scene, 'pilasterCapitals', px2 + nx * 0.04, baseY + height - 0.95, pz2 + nz * 0.04,
+            0.38, 0.32, 0.78, yaw, CREAM);
+        }
+      }
       // Foundation shrubs along longer walls.
       if (len >= 14) {
         const n = Math.floor(len / 9.5);
@@ -2284,17 +3486,58 @@ function addCampusDetail(scene) {
           const t = (k + 0.5) / n;
           const sx = ax + (bx - ax) * t + nx * 2.15;
           const sz = az + (bz - az) * t + nz * 2.15;
-          if (inBuildingFast(sx, sz) || roadEdgeDistance(sx, sz) < 0.7) continue;
+          const r = 1.05 + hash01(sx, sz) * 0.75;
+          if (inBuildingFast(sx, sz) || roadEdgeDistance(sx, sz) < r * 1.25 + 0.3) continue;
+          if (ENTRANCES.some((e) => Math.hypot(e.x - sx, e.z - sz) < 4)) continue;
           if (!clearOfLand(sx, sz, ['parking', 'water', 'pitch', 'stadium'])) continue;
-          const r = 1.5 + hash01(sx, sz) * 1.1;
           const gy = heightAt(sx, sz);
           dAdd(scene, 'foundationShrubs', 'sphere', 'std', sx, gy + r * 0.32, sz,
             r * 1.25, r * 0.85, r * 1.25, yawQuat(hash01(sz, sx) * 3),
             GREENS[Math.floor(hash01(sx, sz, 3) * GREENS.length)], gy - 0.06);
           if (hash01(sx, sz, 5) < 0.65) {
             dAdd(scene, 'shrubSnowCaps', 'sphere', 'std', sx, gy + r * 0.62, sz,
-              r * 0.95, r * 0.34, r * 0.95, yawQuat(0), '#eef3f1');
+              r * 0.95, r * 0.34, r * 0.95, yawQuat(0), '#edf2f7');
           }
+        }
+        // Conical evergreens staggered between the round shrubs, a second
+        // row closer to the wall, so foundations read planted, not dotted.
+        for (let k = 0; k <= n; k += 1) {
+          const t = k / n;
+          if (t < 0.04 || t > 0.96) continue;
+          const sx = ax + (bx - ax) * t + nx * 2.75;
+          const sz = az + (bz - az) * t + nz * 2.75;
+          if (inBuildingFast(sx, sz) || roadEdgeDistance(sx, sz) < 1.1) continue;
+          if (ENTRANCES.some((e) => Math.hypot(e.x - sx, e.z - sz) < 4)) continue;
+          if (!clearOfLand(sx, sz, ['parking', 'water', 'pitch', 'stadium'])) continue;
+          const h = 1.35 + hash01(sx, sz, 11) * 0.8;
+          const gy = heightAt(sx, sz);
+          dAdd(scene, 'foundationConeShrubs', 'cone', 'std', sx, gy + h / 2 - 0.05, sz,
+            1.55, h, 1.55, yawQuat(hash01(sz, sx, 12) * 3),
+            GREENS[Math.floor(hash01(sx, sz, 13) * GREENS.length)], gy - 0.05);
+          if (hash01(sx, sz, 14) < 0.55) {
+            dAdd(scene, 'coneShrubSnow', 'cone', 'std', sx, gy + h * 0.82, sz,
+              0.72, h * 0.42, 0.72, yawQuat(0), '#edf2f7');
+          }
+        }
+        // Utility / HVAC cabinets against long walls, clear of entrances.
+        const units = Math.floor(len / 26);
+        for (let k = 0; k < units; k += 1) {
+          const t = (k + 0.5) / units;
+          const ux = ax + (bx - ax) * t + nx * 1.2;
+          const uz = az + (bz - az) * t + nz * 1.2;
+          if (hash01(ux, uz, 17) > 0.55) continue;
+          if (inBuildingFast(ux, uz) || roadEdgeDistance(ux, uz) < 0.9) continue;
+          if (!clearOfLand(ux, uz, ['parking', 'water', 'pitch', 'stadium'])) continue;
+          if (ENTRANCES.some((e) => Math.hypot(e.x - ux, e.z - uz) < 7)) continue;
+          const gy = heightAt(ux, uz);
+          dGroundBox(scene, 'utilityCabinets', ux, uz, 0.78, 0.98, 1.3, yaw,
+            '#8b9494', 'metal', -0.03);
+          dAdd(scene, 'utilityFans', 'disc', 'paint', ux, gy + 0.99, uz,
+            0.92, 1, 0.92, slopeQuaternion(ux, uz, yaw), '#4a5054');
+          dAdd(scene, 'utilityConduits', 'cyl', 'metal',
+            ux - nx * 0.62, gy + 1.15, uz - nz * 0.62,
+            0.13, 2.4, 0.13, yawQuat(0), '#6a7276', gy - 0.03);
+          addCollider(ux, uz, 0.72);
         }
       }
     }
@@ -2328,7 +3571,7 @@ function addCampusDetail(scene) {
       if (hash01(bi, 4) < 0.6) {
         dAdd(scene, 'roofSnowPatches', 'disc', 'paint', cx, baseY + height + 0.16, cz,
           Math.min(11, (maxX - minX) * 0.45), 1, Math.min(8, (maxZ - minZ) * 0.45),
-          yawQuat(hash01(bi, 8) * 3), '#eef3f1');
+          yawQuat(hash01(bi, 8) * 3), '#edf2f7');
       }
     } else if (pitched && area > 300) {
       for (const s of [-0.18, 0.18]) {
@@ -2345,6 +3588,35 @@ function addCampusDetail(scene) {
     const yaw = Math.atan2(e.outX, e.outZ);
     const sideX = e.outZ; const sideZ = -e.outX;
     const at = (side, out) => [e.x + sideX * side + e.outX * out, e.z + sideZ * side + e.outZ * out];
+    // Recessed entry surround: pilasters, lintel, lit transom and side
+    // lights framing the door, a threshold slab and flanking bollards.
+    for (const s of [-1, 1]) {
+      const [px, pz] = at(s * 2.9, 0.3);
+      dBox(scene, 'entrancePilasters', px, e.baseY + 1.95, pz, 0.55, 3.9, 0.62, yaw, CREAM);
+      const [lx, lz] = at(s * 2.28, 0.16);
+      dBox(scene, 'entranceSideLights', lx, e.baseY + 1.7, lz, 0.52, 3.1, 0.12, yaw,
+        '#e8c98f', 'glass');
+      const [bx2, bz2] = at(s * 2.7, 4.45);
+      if (!inBuildingFast(bx2, bz2) && roadEdgeDistance(bx2, bz2) > 0.25) {
+        const gy = heightAt(bx2, bz2);
+        dAdd(scene, 'entranceBollards', 'cyl', 'metal', bx2, gy + 0.42, bz2,
+          0.27, 0.9, 0.27, yawQuat(0), '#39444a', gy - 0.03);
+        dAdd(scene, 'entranceBollardBands', 'cyl', 'std', bx2, gy + 0.7, bz2,
+          0.3, 0.15, 0.3, yawQuat(0), '#e8c766');
+        addCollider(bx2, bz2, 0.3);
+      }
+    }
+    dBox(scene, 'entranceLintels', e.x + e.outX * 0.34, e.baseY + 3.92, e.z + e.outZ * 0.34,
+      6.5, 0.42, 0.62, yaw, CREAM);
+    dBox(scene, 'entranceTransoms', e.x + e.outX * 0.18, e.baseY + 3.42, e.z + e.outZ * 0.18,
+      3.6, 0.5, 0.12, yaw, '#f0dcb2', 'glass');
+    {
+      const [tx, tz] = at(0, 3.65);
+      if (!inBuildingFast(tx, tz)) {
+        dGroundBox(scene, 'entranceThresholds', tx, tz, 4.8, 0.1, 1.0, yaw,
+          '#b9b4a6', 'std', 0.01);
+      }
+    }
     dAdd(scene, 'entranceWreaths', 'torus', 'std', e.x + e.outX * 0.34, e.baseY + 2.4,
       e.z + e.outZ * 0.34, 1.15, 1.15, 1, yawQuat(yaw), '#2c5c40');
     dAdd(scene, 'entranceWreathBows', 'sphere', 'std', e.x + e.outX * 0.46, e.baseY + 1.82,
@@ -2373,6 +3645,46 @@ function addCampusDetail(scene) {
         const bx = rx + sideX * k * 0.95; const bz = rz + sideZ * k * 0.95;
         dAdd(scene, 'bikeRacks', 'torus', 'metal', bx, heightAt(bx, bz) + 0.42, bz,
           0.95, 0.95, 0.55, yawQuat(yaw + Math.PI / 2), '#8b979c', heightAt(bx, bz) - 0.05);
+      }
+      // Two more hoops where the ground stays clear, plus a rack collider.
+      for (let k = 3; k < 5; k += 1) {
+        const bx = rx + sideX * k * 0.95; const bz = rz + sideZ * k * 0.95;
+        if (inBuildingFast(bx, bz) || roadEdgeDistance(bx, bz) < 0.35) continue;
+        if (!clearOfLand(bx, bz, ['parking', 'water'])) continue;
+        dAdd(scene, 'bikeRacks', 'torus', 'metal', bx, heightAt(bx, bz) + 0.42, bz,
+          0.95, 0.95, 0.55, yawQuat(yaw + Math.PI / 2), '#8b979c', heightAt(bx, bz) - 0.05);
+      }
+      addCollider(rx + sideX * 1.9, rz + sideZ * 1.9, 0.8);
+    }
+    // Trash can on the rack side of every entrance; picnic table on the
+    // lawn side of every third, both clear of paths.
+    {
+      const [tx, tz] = at(4.1, 5.0);
+      if (!inBuildingFast(tx, tz) && roadEdgeDistance(tx, tz) > 0.35
+        && clearOfLand(tx, tz, ['parking', 'water'])) {
+        const gy = heightAt(tx, tz);
+        dAdd(scene, 'trashBins', 'cyl', 'metal', tx, gy + 0.42, tz,
+          0.62, 0.9, 0.62, yawQuat(0), '#2e4a3a', gy - 0.03);
+        dAdd(scene, 'trashBinRims', 'cyl', 'metal', tx, gy + 0.9, tz,
+          0.7, 0.1, 0.7, yawQuat(0), '#39444a');
+        dAdd(scene, 'trashBinLids', 'disc', 'paint', tx, gy + 0.96, tz,
+          0.58, 1, 0.58, slopeQuaternion(tx, tz, 0), '#20262b');
+        addCollider(tx, tz, 0.42);
+      }
+    }
+    if (ei % 3 === 0) {
+      const [px, pz] = at(-8.2, 7.2);
+      if (!inBuildingFast(px, pz) && roadEdgeDistance(px, pz) > 1.1
+        && clearOfLand(px, pz, ['parking', 'water', 'pitch', 'stadium'])) {
+        dGroundBox(scene, 'picnicTables', px, pz, 2.1, 0.1, 1.05, yaw, '#7a5c40', 'std', 0.74);
+        for (const s of [-1, 1]) {
+          const [sx2, sz2] = [px + e.outX * s * 0.82, pz + e.outZ * s * 0.82];
+          dGroundBox(scene, 'picnicBenches', sx2, sz2, 2.1, 0.09, 0.34, yaw, '#8a6a4a', 'std', 0.44);
+          const [lx2, lz2] = [px + sideX * s * 0.8, pz + sideZ * s * 0.8];
+          dGroundBox(scene, 'picnicLegs', lx2, lz2, 0.12, 0.76, 1.5, yaw, '#5d4632', 'std', -0.02);
+        }
+        dGroundBox(scene, 'picnicSnow', px, pz, 1.9, 0.07, 0.9, yaw, '#edf2f7', 'std', 0.85);
+        addCollider(px, pz, 0.82);
       }
     }
     const [gx, gz] = at(-5.8, 3.4);
@@ -2422,10 +3734,11 @@ function addCampusDetail(scene) {
       }
       continue;
     }
-    if (road.width < 6) continue;
+    if (road.width < 6 || road.cls === 'service') continue;
     for (const side of [-1, 1]) {
       walkRoad(road.points, 6, side * (road.width / 2 + 0.24), (x, z, angle) => {
-        if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < -0.05) return;
+        if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < 0.1) return;
+        if (!clearOfLand(x, z, ['parking'])) return;
         dGroundBox(scene, 'curbs', x, z, 0.36, 0.18, 6.1, angle,
           hash01(x, z) > 0.5 ? '#b9bcb4' : '#a9aca4', 'std', -0.03);
       });
@@ -2537,13 +3850,53 @@ function addCampusDetail(scene) {
       addCollider(px, pz, 0.32);
       break;
     }
+    // Planters on up to two clear corners of the intersection.
+    let plantersPlaced = 0;
+    for (let k = 0; k < 8 && plantersPlaced < 2; k += 1) {
+      const a = (k / 8) * Math.PI * 2 + 0.85;
+      const px = x + Math.cos(a) * (maxOther / 2 + 3.1);
+      const pz = z + Math.sin(a) * (maxOther / 2 + 3.1);
+      if (inBuildingFast(px, pz) || roadEdgeDistance(px, pz) < 1.05) continue;
+      if (!clearOfLand(px, pz, ['parking', 'water', 'pitch', 'stadium'])) continue;
+      const gy = heightAt(px, pz);
+      dGroundBox(scene, 'cornerPlanters', px, pz, 1.6, 0.58, 0.85, a, '#8a4f3d', 'std', -0.03);
+      dAdd(scene, 'cornerPlanterShrubs', 'sphere', 'std', px, gy + 0.85, pz,
+        1.45, 0.9, 0.85, yawQuat(a), GREENS[plantersPlaced % GREENS.length]);
+      for (const s of [-0.45, 0.45]) {
+        dAdd(scene, 'cornerPlanterFlowers', 'sphere', 'std',
+          px + Math.cos(a) * s, gy + 1.18, pz - Math.sin(a) * s,
+          0.22, 0.22, 0.22, yawQuat(0), s < 0 ? '#c23b47' : '#e8c766');
+      }
+      addCollider(px, pz, 0.75);
+      plantersPlaced += 1;
+    }
+    // Bollards guarding two clear corners (the campus data has only one
+    // footway/street crossing, so intersections carry the bollards).
+    let bollardsPlaced = 0;
+    for (let k = 0; k < 8 && bollardsPlaced < 2; k += 1) {
+      const a = (k / 8) * Math.PI * 2 + 0.15;
+      const px = x + Math.cos(a) * (maxOther / 2 + 2.0);
+      const pz = z + Math.sin(a) * (maxOther / 2 + 2.0);
+      if (inBuildingFast(px, pz) || roadEdgeDistance(px, pz) < 0.42) continue;
+      if (!clearOfLand(px, pz, ['parking', 'water'])) continue;
+      const gy = heightAt(px, pz);
+      dAdd(scene, 'cornerBollards', 'cyl', 'metal', px, gy + 0.43, pz,
+        0.27, 0.9, 0.27, yawQuat(0), '#39444a', gy - 0.03);
+      dAdd(scene, 'cornerBollardBands', 'cyl', 'std', px, gy + 0.7, pz,
+        0.3, 0.16, 0.3, yawQuat(0), '#f2f3ee');
+      dAdd(scene, 'cornerBollardCaps', 'sphere', 'std', px, gy + 0.92, pz,
+        0.27, 0.22, 0.27, yawQuat(0), '#39444a');
+      addCollider(px, pz, 0.29);
+      bollardsPlaced += 1;
+    }
   }
 
   // ----- parking: wheel stops, accessible stalls, lot lights, curbs -----
   const spots = parkingSpots(null, 1);
   for (const [x, z, heading] of spots) {
-    const wx = x + Math.sin(heading) * 2.62; const wz = z + Math.cos(heading) * 2.62;
-    dGroundBox(scene, 'parkingWheelStops', wx, wz, 1.7, 0.17, 0.24, heading, '#b9b4a6', 'std', 0.03);
+    // Head of stall is opposite the aisle (nose points at aisle).
+    const wx = x - Math.sin(heading) * 2.15; const wz = z - Math.cos(heading) * 2.15;
+    dGroundBox(scene, 'parkingWheelStops', wx, wz, 1.7, 0.15, 0.15, heading, '#a8a499', 'std', 0.0);
   }
   const accessibleSeen = new Set();
   for (const e of ENTRANCES) {
@@ -2564,7 +3917,20 @@ function addCampusDetail(scene) {
   for (const land of CAMPUS_LAND.filter((l) => l.kind === 'parking')) {
     for (let i = 0, j = land.poly.length - 1; i < land.poly.length; j = i, i += 1) {
       const [ax, az] = land.poly[j]; const [bx, bz] = land.poly[i];
-      dSegment(scene, 'parkingCurbs', ax, az, bx, bz, 0.32, 0.17, '#a9aca4', 'std', -0.02);
+      // Perimeter curb only in short runs that clear every road surface;
+      // lot entrances / aisle crossings stay open, nothing crosses a lot.
+      const len = Math.hypot(bx - ax, bz - az);
+      const n = Math.max(1, Math.ceil(len / 4));
+      for (let k = 0; k < n; k += 1) {
+        const t0 = k / n; const t1 = (k + 1) / n;
+        const mx = ax + (bx - ax) * (t0 + t1) / 2;
+        const mz = az + (bz - az) * (t0 + t1) / 2;
+        if (roadEdgeDistance(mx, mz) < 0.35 || inBuildingFast(mx, mz)) continue;
+        dSegment(scene, 'parkingCurbs',
+          ax + (bx - ax) * t0, az + (bz - az) * t0,
+          ax + (bx - ax) * t1, az + (bz - az) * t1,
+          0.28, 0.14, '#a9aca4', 'std', -0.02);
+      }
     }
     const [minX, maxX, minZ, maxZ] = polyBBox(land.poly);
     for (let x = minX + 23; x < maxX; x += 46) {
@@ -2583,8 +3949,387 @@ function addCampusDetail(scene) {
     }
   }
 
+  // ----- street furniture: benches, racks, hydrants, bus stops, bollards --
+  // Everything here is instanced through the detail buckets (no new draw
+  // calls), placed clear of paths/roads, with colliders on solid pieces.
+  const offsetPt = (cx, cz, angle, lx, lz) => [
+    cx + Math.cos(angle) * lx + Math.sin(angle) * lz,
+    cz - Math.sin(angle) * lx + Math.cos(angle) * lz,
+  ];
+  const clearSpot = (x, z, minRoad) => !inBuildingFast(x, z)
+    && roadEdgeDistance(x, z) >= minRoad
+    && clearOfLand(x, z, ['parking', 'water', 'pitch', 'stadium', 'bunker']);
+  const farFrom = (list, x, z, d) => list.every(([px, pz]) => Math.hypot(px - x, pz - z) >= d);
+
+  const benchPts = [];
+  for (const road of CAMPUS_ROADS.filter((r) => r.cls === 'footway')) {
+    for (const side of [-1, 1]) {
+      walkRoad(road.points, 58, side * (road.width / 2 + 1.75), (x, z, angle) => {
+        if (benchPts.length >= 72 || hash01(x, z, 211) > 0.55 || !clearSpot(x, z, 0.95)) return;
+        if (!farFrom(benchPts, x, z, 20)) return;
+        if (ENTRANCES.some((e) => Math.hypot(e.x - x, e.z - z) < 9)) return;
+        benchPts.push([x, z]);
+        for (const lx of [-0.19, 0, 0.19]) {
+          const [sx, sz] = offsetPt(x, z, angle, lx, 0);
+          dGroundBox(scene, 'pathBenches', sx, sz, 0.16, 0.07, 2.05, angle, '#7a5c40', 'std', 0.45);
+        }
+        for (const base of [0.72, 0.97]) {
+          const [sx, sz] = offsetPt(x, z, angle, side * 0.35, 0);
+          dGroundBox(scene, 'pathBenchBacks', sx, sz, 0.07, 0.17, 2.05, angle, '#7a5c40', 'std', base);
+        }
+        for (const lz of [-0.86, 0.86]) {
+          const [sx, sz] = offsetPt(x, z, angle, 0, lz);
+          dGroundBox(scene, 'pathBenchLegs', sx, sz, 0.58, 0.46, 0.1, angle, '#39444a', 'metal', -0.02);
+        }
+        for (const lz of [-0.96, 0.96]) {
+          const [sx, sz] = offsetPt(x, z, angle, side * 0.04, lz);
+          dGroundBox(scene, 'pathBenchArms', sx, sz, 0.62, 0.06, 0.09, angle, '#39444a', 'metal', 0.65);
+          const [ux, uz] = offsetPt(x, z, angle, side * 0.28, lz);
+          dGroundBox(scene, 'pathBenchArmPosts', ux, uz, 0.08, 0.24, 0.08, angle, '#39444a', 'metal', 0.44);
+        }
+        addCollider(x, z, 0.9);
+        if (benchPts.length % 2 === 0) {
+          const [tx, tz] = offsetPt(x, z, angle, side * 0.15, 1.6);
+          if (clearSpot(tx, tz, 0.6)) {
+            const gy = heightAt(tx, tz);
+            dAdd(scene, 'trashBins', 'cyl', 'metal', tx, gy + 0.42, tz,
+              0.62, 0.9, 0.62, yawQuat(0), '#2e4a3a', gy - 0.03);
+            dAdd(scene, 'trashBinRims', 'cyl', 'metal', tx, gy + 0.9, tz,
+              0.7, 0.1, 0.7, yawQuat(0), '#39444a');
+            dAdd(scene, 'trashBinLids', 'disc', 'paint', tx, gy + 0.96, tz,
+              0.58, 1, 0.58, slopeQuaternion(tx, tz, 0), '#20262b');
+            addCollider(tx, tz, 0.42);
+          }
+        }
+      });
+    }
+  }
+
+  const rackPts = [];
+  for (const road of CAMPUS_ROADS.filter((r) => r.cls === 'footway')) {
+    for (const side of [-1, 1]) {
+      walkRoad(road.points, 64, side * (road.width / 2 + 1.9), (x, z, angle) => {
+        if (rackPts.length >= 26 || hash01(x, z, 223) > 0.3 || !clearSpot(x, z, 1.0)) return;
+        if (!farFrom(rackPts, x, z, 55) || !farFrom(benchPts, x, z, 7)) return;
+        rackPts.push([x, z]);
+        for (const hoopZ of [-0.95, 0, 0.95]) {
+          const tops = [];
+          for (const lx of [-0.42, 0.42]) {
+            const [px, pz] = offsetPt(x, z, angle, lx, hoopZ);
+            const gy = heightAt(px, pz);
+            dBeam(scene, 'pathBikeRacks', px, gy - 0.03, pz, px, gy + 0.84, pz, 0.045, '#8b979c');
+            tops.push([px, gy + 0.84, pz]);
+          }
+          dBeam(scene, 'pathBikeRacks', tops[0][0], tops[0][1], tops[0][2],
+            tops[1][0], tops[1][1], tops[1][2], 0.045, '#8b979c');
+        }
+        addCollider(x, z, 0.8);
+      });
+    }
+  }
+
+  const hydrantPts = [];
+  for (const road of streets) {
+    for (const side of [-1, 1]) {
+      walkRoad(road.points, 58, side * (road.width / 2 + 2.1), (x, z, angle) => {
+        if (hydrantPts.length >= 48 || hash01(x, z, 227) > 0.2 || !clearSpot(x, z, 0.85)) return;
+        if (!farFrom(hydrantPts, x, z, 70)) return;
+        hydrantPts.push([x, z]);
+        const gy = heightAt(x, z);
+        dAdd(scene, 'hydrantBases', 'cyl', 'std', x, gy + 0.05, z,
+          0.58, 0.14, 0.58, yawQuat(0), '#8c2b2e', gy - 0.03);
+        dAdd(scene, 'hydrants', 'cyl', 'std', x, gy + 0.42, z,
+          0.38, 0.72, 0.38, yawQuat(0), '#b3232a', gy - 0.03);
+        dAdd(scene, 'hydrantBonnets', 'cone', 'std', x, gy + 0.92, z,
+          0.46, 0.32, 0.46, yawQuat(0), '#c9ced2');
+        const capQuat = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(0, angle, Math.PI / 2, 'YXZ'),
+        );
+        for (const s of [-1, 1]) {
+          const [px, pz] = offsetPt(x, z, angle, s * 0.24, 0);
+          dAdd(scene, 'hydrantCaps', 'cyl', 'metal', px, gy + 0.55, pz,
+            0.2, 0.22, 0.2, capQuat, '#c9ced2');
+        }
+        addCollider(x, z, 0.36);
+      });
+    }
+  }
+
+  const busPts = [];
+  for (const road of streets.filter((r) => r.cls !== 'tertiary')) {
+    for (const side of [-1, 1]) {
+      walkRoad(road.points, 64, side * (road.width / 2 + 2.85), (x, z, angle) => {
+        if (busPts.length >= 16 || hash01(x, z, 229) > 0.22 || !clearSpot(x, z, 1.5)) return;
+        if (!farFrom(busPts, x, z, 150) || !farFrom(benchPts, x, z, 10)) return;
+        // All four shelter posts must also clear roads/parking/buildings.
+        const postsClear = [-0.82, 0.82].every((lx) => [-1.95, 1.95].every((lz) => {
+          const [px, pz] = offsetPt(x, z, angle, lx, lz);
+          return clearSpot(px, pz, 0.35);
+        }));
+        if (!postsClear) return;
+        busPts.push([x, z]);
+        for (const lx of [-0.82, 0.82]) {
+          for (const lz of [-1.95, 1.95]) {
+            const [px, pz] = offsetPt(x, z, angle, lx, lz);
+            const gy = heightAt(px, pz);
+            dAdd(scene, 'busStopPosts', 'cyl', 'metal', px, gy + 1.25, pz,
+              0.15, 2.55, 0.15, yawQuat(0), '#39444a', gy - 0.03);
+          }
+        }
+        dGroundBox(scene, 'busStopRoofs', x, z, 2.15, 0.14, 4.55, angle, '#16294d', 'std', 2.54);
+        dGroundBox(scene, 'busStopRoofSnow', x, z, 2.0, 0.08, 4.4, angle, '#edf2f7', 'std', 2.7);
+        {
+          const [px, pz] = offsetPt(x, z, angle, side * 0.82, 0);
+          dGroundBox(scene, 'busStopGlass', px, pz, 0.06, 1.55, 4.0, angle, '#9fc4d4', 'glass', 0.5);
+          const [qx, qz] = offsetPt(x, z, angle, 0, -1.95);
+          dGroundBox(scene, 'busStopGlass', qx, qz, 1.65, 1.55, 0.06, angle, '#9fc4d4', 'glass', 0.5);
+          const [sx, sz] = offsetPt(x, z, angle, side * 0.45, 0);
+          dGroundBox(scene, 'busStopBenches', sx, sz, 0.45, 0.08, 3.4, angle, '#7a5c40', 'std', 0.46);
+          for (const lz of [-1.4, 1.4]) {
+            const [lx2, lz2] = offsetPt(x, z, angle, side * 0.45, lz);
+            dGroundBox(scene, 'busStopBenchLegs', lx2, lz2, 0.4, 0.46, 0.09, angle, '#39444a', 'metal', -0.02);
+          }
+          const [gx, gz] = offsetPt(x, z, angle, -side * 0.7, 2.85);
+          if (clearSpot(gx, gz, 0.7)) {
+            const gy = heightAt(gx, gz);
+            dAdd(scene, 'busStopSignPosts', 'cyl', 'metal', gx, gy + 1.5, gz,
+              0.12, 3.05, 0.12, yawQuat(0), '#5c666b', gy - 0.03);
+            dBox(scene, 'busStopSigns', gx, gy + 2.62, gz, 0.07, 0.92, 0.68, angle, '#16294d');
+            dBox(scene, 'busStopSignStripes', gx, gy + 2.9, gz, 0.09, 0.24, 0.68, angle, '#e8c766');
+            addCollider(gx, gz, 0.3);
+          }
+        }
+        for (const lz of [-1.95, 1.95]) {
+          const [px, pz] = offsetPt(x, z, angle, side * 0.82, lz);
+          addCollider(px, pz, 0.32);
+        }
+      });
+    }
+  }
+
+  // Crossing bollards and pedestrian signs at the footway/street crossings.
+  for (const [x, z, angle, width] of CROSSINGS) {
+    for (const ns of [-1, 1]) {
+      for (const ts of [-1, 1]) {
+        const [px, pz] = offsetPt(x, z, angle, ns * (width / 2 + 1.05), ts * 2.35);
+        if (!clearSpot(px, pz, 0.38)) continue;
+        const gy = heightAt(px, pz);
+        dAdd(scene, 'crossingBollards', 'cyl', 'metal', px, gy + 0.43, pz,
+          0.27, 0.9, 0.27, yawQuat(0), '#39444a', gy - 0.03);
+        dAdd(scene, 'crossingBollardBands', 'cyl', 'std', px, gy + 0.7, pz,
+          0.3, 0.16, 0.3, yawQuat(0), '#f2f3ee');
+        dAdd(scene, 'crossingBollardCaps', 'sphere', 'std', px, gy + 0.92, pz,
+          0.27, 0.22, 0.27, yawQuat(0), '#39444a');
+        addCollider(px, pz, 0.29);
+      }
+      const [px, pz] = offsetPt(x, z, angle, ns * (width / 2 + 1.35), 2.9);
+      if (!clearSpot(px, pz, 0.4)) continue;
+      const gy = heightAt(px, pz);
+      dAdd(scene, 'crossingSignPosts', 'cyl', 'metal', px, gy + 1.45, pz,
+        0.12, 2.95, 0.12, yawQuat(0), '#5c666b', gy - 0.03);
+      dAdd(scene, 'crossingSigns', 'oct', 'std', px, gy + 2.68, pz,
+        0.92, 0.92, 0.07, yawQuat(angle), '#e8c766');
+      addCollider(px, pz, 0.3);
+    }
+  }
+
+  // Ploughed snow mounds along street verges and in parking-lot corners
+  // (corner piles kept clear of every parked and hero car).
+  let snowMounds = 0;
+  for (const road of streets) {
+    for (const side of [-1, 1]) {
+      walkRoad(road.points, 23, side * (road.width / 2 + 1.05), (x, z, angle) => {
+        if (snowMounds >= 330 || hash01(x, z, 71) > 0.38) return;
+        if (!clearSpot(x, z, 0.62)) return;
+        snowMounds += 1;
+        const gy = heightAt(x, z);
+        const h = 0.65 + hash01(x, z, 73) * 0.5;
+        dAdd(scene, 'snowMounds', 'cone', 'std', x, gy + h / 2 - 0.06, z,
+          1.7 + hash01(x, z, 79) * 1.2, h, 2.6 + hash01(x, z, 83) * 1.6,
+          yawQuat(angle), hash01(x, z, 89) > 0.5 ? '#edf2f7' : '#e2eae6', gy - 0.06);
+      });
+    }
+  }
+  {
+    const heroPts = resolveHeroSpots().flat();
+    let cornerPiles = 0;
+    for (const land of CAMPUS_LAND.filter((l) => l.kind === 'parking')) {
+      const cx = land.poly.reduce((n, q) => n + q[0], 0) / land.poly.length;
+      const cz = land.poly.reduce((n, q) => n + q[1], 0) / land.poly.length;
+      for (const [vx, vz] of land.poly) {
+        if (cornerPiles >= 90 || hash01(vx, vz, 97) > 0.55) continue;
+        const dx = cx - vx; const dz = cz - vz;
+        const dl = Math.hypot(dx, dz) || 1;
+        const px = vx + (dx / dl) * 2.6; const pz = vz + (dz / dl) * 2.6;
+        if (!pointInPoly(px, pz, land.poly) || inBuildingFast(px, pz)) continue;
+        if ((PLACEMENT ? PLACEMENT.cars : []).some(([qx, qz]) => Math.hypot(qx - px, qz - pz) < 3.6)) continue;
+        if (heroPts.some(([qx, qz]) => Math.hypot(qx - px, qz - pz) < 3.6)) continue;
+        cornerPiles += 1;
+        const gy = heightAt(px, pz);
+        const h = 0.9 + hash01(px, pz, 101) * 0.7;
+        dAdd(scene, 'parkingSnowPiles', 'cone', 'std', px, gy + h / 2 - 0.06, pz,
+          3.1, h, 3.1, yawQuat(hash01(px, pz, 103) * 3), '#edf2f7', gy - 0.06);
+      }
+    }
+  }
+
+  // Low evergreen shrubs edging the footways.
+  let pathShrubs = 0;
+  for (const road of CAMPUS_ROADS.filter((r) => r.cls === 'footway')) {
+    for (const side of [-1, 1]) {
+      walkRoad(road.points, 27, side * (road.width / 2 + 2.1), (x, z) => {
+        if (pathShrubs >= 260 || hash01(x, z, 107) > 0.52) return;
+        if (!clearSpot(x, z, 1.15) || !farFrom(benchPts, x, z, 3.2)) return;
+        pathShrubs += 1;
+        const gy = heightAt(x, z);
+        const h = 0.62 + hash01(x, z, 109) * 0.4;
+        const green = GREENS[Math.floor(hash01(x, z, 127) * GREENS.length)];
+        dAdd(scene, 'pathShrubs', 'sphere', 'std', x, gy + h * 0.52, z,
+          1.15, h, 1.15, yawQuat(hash01(x, z, 113) * 3), green, gy - 0.05);
+        dAdd(scene, 'pathShrubs', 'sphere', 'std', x + 0.34, gy + h * 0.4, z + 0.2,
+          0.8, h * 0.78, 0.8, yawQuat(hash01(x, z, 139) * 3), green, gy - 0.05);
+        dAdd(scene, 'pathShrubs', 'sphere', 'std', x - 0.32, gy + h * 0.44, z - 0.18,
+          0.85, h * 0.82, 0.85, yawQuat(hash01(x, z, 149) * 3), green, gy - 0.05);
+        if (hash01(x, z, 131) < 0.6) {
+          dAdd(scene, 'pathShrubSnow', 'sphere', 'std', x, gy + h * 0.92, z,
+            0.82, h * 0.3, 0.82, yawQuat(0), '#edf2f7');
+        }
+      });
+    }
+  }
+
+  // ----- parked-car detail: roof snow, mirrors, rear plates -----
+  // Anchored per Kenney model (KENNEY_DETAIL); procedural fallback cars
+  // already carry modelled mirrors/snow, so they are skipped here.
+  for (const [x, z, heading, model] of (PLACEMENT ? PLACEMENT.cars : [])) {
+    const spec = KENNEY_DETAIL[model];
+    if (!spec) continue;
+    const [roofY, roofLen, roofZ, halfW, mirrorY, mirrorZ, rearZ] = spec;
+    const gy = heightAt(x, z) + 0.02;
+    const quat = slopeQuaternion(x, z, heading);
+    const atCar = (lx, lz) => offsetPt(x, z, heading, lx, lz);
+    if (hash01(x, z, 137) < 0.82) {
+      const [px, pz] = atCar(0, roofZ);
+      dAdd(scene, 'carRoofSnow', 'box', 'std', px, gy + roofY, pz,
+        halfW * 2 - 0.36, 0.1, roofLen, quat, '#f2f6f6');
+      if (model === 'truck') {
+        const [bx, bz] = atCar(0, -1.5);
+        dAdd(scene, 'carBedSnow', 'box', 'std', bx, gy + 1.02, bz,
+          1.5, 0.09, 1.9, quat, '#f2f6f6');
+      }
+    }
+    for (const s of [-1, 1]) {
+      const [px, pz] = atCar(s * (halfW + 0.05), mirrorZ);
+      dAdd(scene, 'carMirrors', 'box', 'metal', px, gy + mirrorY, pz,
+        0.24, 0.16, 0.1, quat, '#23272b');
+    }
+    if (model !== 'tractor' && hash01(x, z, 139) < 0.9) {
+      const [px, pz] = atCar(0, rearZ - 0.03);
+      dAdd(scene, 'carPlates', 'box', 'std', px, gy + 0.58, pz,
+        0.54, 0.17, 0.05, quat, '#eef0e2');
+    }
+  }
+
   // ----- vegetation & ground variation -----
+  // Additional planted trees on open grass: mixed species and sizes
+  // (young staked saplings to near-mature), never in buildings, on
+  // roads/paths, in parking, on pitches/fairways or in water.
+  {
+    let treeSeed = 20261217;
+    const treeRand = () => {
+      treeSeed = (treeSeed * 1103515245 + 12345) % 2147483648;
+      return treeSeed / 2147483648;
+    };
+    const treeGrid = new Map();
+    const gridKey = (x, z) => `${Math.floor(x / 9)},${Math.floor(z / 9)}`;
+    const gridAdd = (x, z) => {
+      const key = gridKey(x, z);
+      if (!treeGrid.has(key)) treeGrid.set(key, []);
+      treeGrid.get(key).push([x, z]);
+    };
+    const gridNear = (x, z, d) => {
+      for (let gx = -1; gx <= 1; gx += 1) {
+        for (let gz = -1; gz <= 1; gz += 1) {
+          const cell = treeGrid.get(`${Math.floor(x / 9) + gx},${Math.floor(z / 9) + gz}`);
+          if (cell && cell.some(([px, pz]) => Math.hypot(px - x, pz - z) < d)) return true;
+        }
+      }
+      return false;
+    };
+    for (const [x, z] of (PLACEMENT ? PLACEMENT.trees : [])) gridAdd(x, z);
+    const fountainPt = CAMPUS_FEATURES.find((f) => f.kind === 'fountain');
+    let planted = 0;
+    for (let attempt = 0; attempt < 9000 && planted < 130; attempt += 1) {
+      const x = (treeRand() * 2 - 1) * (GAME_CONFIG.world.boundary - 16);
+      const z = (treeRand() * 2 - 1) * (GAME_CONFIG.world.depthBoundary - 16);
+      if (roadEdgeDistance(x, z) < 3.4 || gridNear(x, z, 8.5)) continue;
+      if (!clearOfLand(x, z, ['parking', 'water', 'pitch', 'stadium', 'bunker',
+        'fairway', 'green', 'tee', 'golf'])) continue;
+      // Open quad and south athletics lawns stay open; planting favours
+      // the wooded SE and forest polygons (the map's density pattern).
+      if (x > 300 && x < 470 && z > -230 && z < -50) continue;
+      if (x > -150 && x < 100 && z > 150 && z < 450) continue;
+      const wooded = !clearOfLand(x, z, ['forest']) || (x > 180 && z > 60);
+      if (!wooded && treeRand() < 0.55) continue;
+      const nearBuilding = [[0, 0], [3.5, 0], [-3.5, 0], [0, 3.5], [0, -3.5]]
+        .some(([dx, dz]) => inBuildingFast(x + dx, z + dz));
+      if (nearBuilding) continue;
+      if (ENTRANCES.some((e) => Math.hypot(e.x - x, e.z - z) < 10)) continue;
+      if (LAMP_POSITIONS.some(([lx, lz]) => Math.hypot(lx - x, lz - z) < 5)) continue;
+      if (CROSSINGS.some(([cx2, cz2]) => Math.hypot(cx2 - x, cz2 - z) < 7)) continue;
+      if (fountainPt && Math.hypot(fountainPt.x - x, fountainPt.z - z) < 17) continue;
+      planted += 1;
+      gridAdd(x, z);
+      if (PLACEMENT) PLACEMENT.trees.push([x, z]);
+      addCollider(x, z, 0.55);
+      const gy = heightAt(x, z);
+      const s = 0.72 + hash01(x, z, 149) * 0.78; // young to near-mature
+      const species = hash01(x, z, 151);
+      const green = GREENS[Math.floor(hash01(x, z, 157) * GREENS.length)];
+      dAdd(scene, 'plantedTreeTrunks', 'cyl', 'std', x, gy + 1.05 * s, z,
+        0.34 * s, 2.3 * s, 0.34 * s, yawQuat(0), '#5d4632', gy - 0.04);
+      if (species < 0.38) {
+        // Pine (broad) or spruce (narrow, taller). Bare deciduous is the
+        // winter default outside the golf course, not a pine plantation.
+        const narrow = species >= 0.24;
+        const w = (narrow ? 2.7 : 3.8) * s;
+        const hMul = narrow ? 1.2 : 1;
+        dAdd(scene, 'plantedPines', 'cone', 'std', x, gy + 4.1 * s * hMul, z,
+          w, 4.7 * s * hMul, w, yawQuat(hash01(x, z, 163) * 3), green);
+        dAdd(scene, 'plantedPineTiers', 'cone', 'std', x, gy + 6.5 * s * hMul, z,
+          w * 0.68, 3.7 * s * hMul, w * 0.68, yawQuat(hash01(z, x, 167) * 3), green);
+        dAdd(scene, 'plantedPineSnow', 'cone', 'std', x, gy + 7.5 * s * hMul, z,
+          w * 0.44, 2.1 * s * hMul, w * 0.44, yawQuat(0), '#e8f0ec');
+      } else if (species < 0.88) {
+        // Bare deciduous: trunk limbs only, winter silhouette.
+        for (let k = 0; k < 5; k += 1) {
+          const a = hash01(x, z, 173 + k) * Math.PI * 2;
+          const reach = (1.7 + hash01(z, x, 179 + k) * 1.1) * s;
+          dBeam(scene, 'plantedBareLimbs', x, gy + 2.0 * s, z,
+            x + Math.cos(a) * reach, gy + (4.6 + hash01(x, z, 181 + k) * 1.6) * s,
+            z + Math.sin(a) * reach, 0.055 * s, '#5c4a38', 'std');
+        }
+      } else {
+        // Round ornamental crown with a snow cap.
+        dAdd(scene, 'plantedRoundCrowns', 'sphere', 'std', x, gy + 4.3 * s, z,
+          4.1 * s, 3.4 * s, 4.1 * s, yawQuat(hash01(x, z, 191) * 3),
+          ['#5c6e46', '#6b7a4e', '#54663f'][Math.floor(hash01(x, z, 193) * 3)]);
+        dAdd(scene, 'plantedRoundSnow', 'sphere', 'std', x, gy + 5.75 * s, z,
+          2.9 * s, 1.15 * s, 2.9 * s, yawQuat(0), '#e8f0ec');
+      }
+      if (s < 0.98) {
+        // Stakes and strap on the young trees.
+        for (const a of [0.6, 0.6 + Math.PI]) {
+          dBeam(scene, 'plantedTreeStakes',
+            x + Math.cos(a) * 0.85, gy - 0.03, z + Math.sin(a) * 0.85,
+            x + Math.cos(a) * 0.14, gy + 1.25 * s, z + Math.sin(a) * 0.14,
+            0.04, '#8a6a4a', 'std');
+        }
+      }
+    }
+  }
   for (const [x, z] of (PLACEMENT ? PLACEMENT.trees : [])) {
+    if (!clearOfLand(x, z, ['forest', 'fairway', 'green', 'tee'])) continue;
     dAdd(scene, 'treeMulchRings', 'disc', 'paint', x, heightAt(x, z) + 0.025, z,
       4.4, 1, 4.4, slopeQuaternion(x, z, 0), '#6b5138', heightAt(x, z) + 0.025);
   }
@@ -2602,7 +4347,7 @@ function addCampusDetail(scene) {
   // Grass-tone patches: green variation only, never bare/snow ground.
   const landBoxes = CAMPUS_LAND.map((l) => ({ kind: l.kind, poly: l.poly, box: polyBBox(l.poly) }));
   const onExcludedLand = (x, z) => landBoxes.some(({ kind, poly, box }) => (
-    ['parking', 'water', 'pitch', 'stadium', 'bunker'].includes(kind)
+    ['parking', 'water', 'pitch', 'stadium', 'bunker', 'fairway', 'green', 'tee'].includes(kind)
     && x >= box[0] && x <= box[1] && z >= box[2] && z <= box[3] && pointInPoly(x, z, poly)
   ));
   let seed = 987654321;
@@ -2615,16 +4360,17 @@ function addCampusDetail(scene) {
     const r = 3.5 + rand() * 6;
     dAdd(scene, 'grassPatches', 'disc', 'paint', x, heightAt(x, z) + 0.012, z,
       r, 1, r * (0.55 + rand() * 0.5), slopeQuaternion(x, z, rand() * 3),
-      ['#5d7d4a', '#71915a', '#54744a', '#67854f', '#7a9a5e'][Math.floor(rand() * 5)],
+      ['#6b9a58', '#7fae66', '#5f8a4e', '#719c5d', '#86b96e'][Math.floor(rand() * 5)],
       heightAt(x, z) + 0.012);
     patches += 1;
   }
-  // Ornamental pines flanking the quad allée.
+  // Ornamental pines flanking the north-south quad brick walk.
   const fountain = CAMPUS_FEATURES.find((f) => f.kind === 'fountain');
   if (fountain) {
-    for (let dx = -62; dx <= 72; dx += 15) {
+    for (let dz = -28; dz <= 22; dz += 9.5) {
       for (const side of [-1, 1]) {
-        const x = fountain.x + dx; const z = fountain.z + side * 6.8;
+        const x = fountain.x + 0.3 + side * 5.4; const z = fountain.z + dz;
+        if (Math.hypot(x - fountain.x, z - fountain.z) < 11) continue;
         if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < 0.4) continue;
         const gy = heightAt(x, z);
         dAdd(scene, 'ornamentalPineTrunks', 'cyl', 'std', x, gy + 0.55, z,
@@ -2634,6 +4380,7 @@ function addCampusDetail(scene) {
         dAdd(scene, 'ornamentalPineSnow', 'cone', 'std', x, gy + 4.35, z,
           1.25, 1.9, 1.25, yawQuat(0), '#e8f0ec');
         addCollider(x, z, 0.55);
+        if (PLACEMENT) PLACEMENT.ornamentalPines.push([x, z]);
       }
     }
     // Fountain benches, rim lights and upper tier.
@@ -2651,9 +4398,9 @@ function addCampusDetail(scene) {
     const fgy = heightAt(fountain.x, fountain.z);
     for (let k = 0; k < 12; k += 1) {
       const a = (k / 12) * Math.PI * 2;
-      dAdd(scene, 'fountainRimLights', 'sphere', 'glow',
+      dAdd(scene, 'fountainRimLights', 'sphere', 'std',
         fountain.x + Math.cos(a) * 6.1, fgy + 1.35, fountain.z + Math.sin(a) * 6.1,
-        0.3, 0.3, 0.3, yawQuat(0), '#ffd88a');
+        0.3, 0.3, 0.3, yawQuat(0), '#e8c98f');
     }
     dAdd(scene, 'fountainTierStem', 'cyl', 'std', fountain.x, fgy + 1.9, fountain.z,
       0.85, 2.2, 0.85, yawQuat(0), '#9aa5a2');
@@ -2664,20 +4411,17 @@ function addCampusDetail(scene) {
   }
 
   // ----- lamps: twin heads, base collars, wreath berries, string lights -----
-  let bannerSeen = 0;
   LAMP_POSITIONS.forEach(([x, z, angle, name]) => {
     const gy = heightAt(x, z);
     dAdd(scene, 'lampBaseCollars', 'cyl', 'metal', x, gy + 0.24, z,
       0.64, 0.56, 0.64, yawQuat(0), '#28343a', gy - 0.04);
     dBox(scene, 'lampArms', x, gy + 6.08, z, 2.7, 0.13, 0.13, angle, '#28343a', 'metal');
     for (const s of [-1.3, 1.3]) {
-      dAdd(scene, 'lampTwinHeads', 'sphere', 'glow',
+      dAdd(scene, 'lampTwinHeads', 'sphere', 'std',
         x + Math.cos(angle) * s, gy + 6.02, z - Math.sin(angle) * s,
         0.44, 0.44, 0.44, yawQuat(0), '#ffe4aa');
     }
-    if (name && bannerSeen < 46
-      && ['West Maumee Street', 'University Avenue', 'Park Avenue', 'College Street'].includes(name)) {
-      bannerSeen += 1;
+    if (name && BANNER_LAMP_KEYS.has(`${x.toFixed(1)},${z.toFixed(1)}`)) {
       for (let k = 0; k < 7; k += 1) {
         const t = (k / 7) * Math.PI * 2;
         const lx = Math.cos(t) * 0.55; const lz = 0.2;
@@ -2688,7 +4432,7 @@ function addCampusDetail(scene) {
       }
     }
   });
-  const bulbColors = ['#ffd66b', '#ec6e62', '#7bbbd0', '#9be15d'];
+  const bulbColors = ['#f2d98c', '#ec6e62', '#7bbbd0', '#7fb069'];
   let spans = 0;
   for (let i = 1; i < LAMP_POSITIONS.length && spans < 70; i += 1) {
     const [ax, az, , aName] = LAMP_POSITIONS[i - 1];
@@ -2702,7 +4446,7 @@ function addCampusDetail(scene) {
       const x = ax + (bx - ax) * t; const z = az + (bz - az) * t;
       const y = (heightAt(ax, az) + (heightAt(bx, bz) - heightAt(ax, az)) * t)
         + 6.0 - Math.sin(t * Math.PI) * 1.25;
-      dAdd(scene, 'lampStringBulbs', 'sphere', 'glow', x, y, z,
+      dAdd(scene, 'lampStringBulbs', 'sphere', 'std', x, y, z,
         0.26, 0.26, 0.26, yawQuat(0), bulbColors[k % 4]);
     }
   }
@@ -2725,7 +4469,7 @@ function addCampusDetail(scene) {
       const side = (dz / 16) % 2 ? -2.1 : 2.1;
       dAdd(scene, 'bridgeLampPoles', 'cyl', 'metal', uc.x + 8 + side, bridgeY + 9.1,
         uc.z + 72 + dz, 0.14, 3.3, 0.14, yawQuat(0), '#39444a');
-      dAdd(scene, 'bridgeLampHeads', 'sphere', 'glow', uc.x + 8 + side, bridgeY + 10.85,
+      dAdd(scene, 'bridgeLampHeads', 'sphere', 'std', uc.x + 8 + side, bridgeY + 10.85,
         uc.z + 72 + dz, 0.42, 0.42, 0.42, yawQuat(0), '#ffe4aa');
     }
     for (let dz = -40; dz <= 40; dz += 8) {
@@ -2737,30 +4481,34 @@ function addCampusDetail(scene) {
   }
   const stadium = place('Fred Zollner Athletic Stadium');
   if (stadium) {
-    const A = [Math.cos(0.72), -Math.sin(0.72)];
-    const B = [Math.sin(0.72), Math.cos(0.72)];
-    for (let t = -32; t <= 32; t += 8) {
-      const cxp = stadium.x + A[0] * t; const czp = stadium.z + A[1] * t;
-      dSegment(scene, 'stadiumYardLines', cxp - B[0] * 21, czp - B[1] * 21,
-        cxp + B[0] * 21, czp + B[1] * 21, 0.3, 0.05, '#eef0e2', 'paint', 0.075);
+    // Same verified NW-SE frame as addLandmarks: A along the field toward
+    // the SE end, B across toward the NE sideline.
+    const C = [55.05, 37.13];
+    const A = [Math.SQRT1_2, Math.SQRT1_2];
+    const B = [Math.SQRT1_2, -Math.SQRT1_2];
+    const at = (a, b) => [C[0] + A[0] * a + B[0] * b, C[1] + A[1] * a + B[1] * b];
+    for (let t = -45.72; t <= 45.73; t += 9.144) { // every 10 yards
+      const [x1, z1] = at(t, -21); const [x2, z2] = at(t, 21);
+      dSegment(scene, 'stadiumYardLines', x1, z1, x2, z2,
+        0.3, 0.05, '#eef0e2', 'paint', 0.075);
     }
-    for (let t = -36; t <= 36; t += 4) {
-      for (const s of [-6, 6]) {
-        const cxp = stadium.x + A[0] * t + B[0] * s;
-        const czp = stadium.z + A[1] * t + B[1] * s;
-        dSegment(scene, 'stadiumHashMarks', cxp - A[0] * 0.8, czp - A[1] * 0.8,
-          cxp + A[0] * 0.8, czp + A[1] * 0.8, 0.26, 0.05, '#eef0e2', 'paint', 0.075);
+    for (let t = -41.15; t <= 41.16; t += 4.572) { // hash marks every 5 yards
+      for (const sOff of [-5.5, 5.5]) {
+        const [x1, z1] = at(t - 0.8, sOff); const [x2, z2] = at(t + 0.8, sOff);
+        dSegment(scene, 'stadiumHashMarks', x1, z1, x2, z2,
+          0.26, 0.05, '#eef0e2', 'paint', 0.075);
       }
     }
-    for (const s of [-1, 1]) {
-      const gx = stadium.x + A[0] * 40 * s; const gz = stadium.z + A[1] * 40 * s;
+    for (const side of [-1, 1]) { // goalposts on the end lines
+      const [gx, gz] = at(side * 54.65, 0);
       const gy = heightAt(gx, gz);
       dBeam(scene, 'goalPosts', gx, gy, gz, gx, gy + 3.1, gz, 0.14, '#e8c766');
-      dBeam(scene, 'goalPosts', gx - B[0] * 2.9, gy + 3.1, gz - B[1] * 2.9,
-        gx + B[0] * 2.9, gy + 3.1, gz + B[1] * 2.9, 0.11, '#e8c766');
+      const [cx1, cz1] = at(side * 54.65, -2.9);
+      const [cx2, cz2] = at(side * 54.65, 2.9);
+      dBeam(scene, 'goalPosts', cx1, gy + 3.1, cz1, cx2, gy + 3.1, cz2, 0.11, '#e8c766');
       for (const u of [-2.9, 2.9]) {
-        dBeam(scene, 'goalPosts', gx + B[0] * u, gy + 3.1, gz + B[1] * u,
-          gx + B[0] * u, gy + 6.4, gz + B[1] * u, 0.1, '#e8c766');
+        const [ux, uz] = at(side * 54.65, u);
+        dBeam(scene, 'goalPosts', ux, gy + 3.1, uz, ux, gy + 6.4, uz, 0.1, '#e8c766');
       }
     }
   }
@@ -2804,51 +4552,129 @@ function addCampusDetail(scene) {
     dAdd(scene, 'waterTowerBeacon', 'sphere', 'glow', feature.x, baseY + 49.1, feature.z,
       0.55, 0.55, 0.55, yawQuat(0), '#ec6e62');
   }
-  const tennis = place('Ryan Tennis Center');
-  if (tennis) {
-    for (let i = 0; i < 6; i += 1) {
-      const x = tennis.x - 27.5 + i * 11;
-      for (const s of [-4.1, 4.1]) {
-        dSegment(scene, 'tennisDetailLines', x + s, tennis.z - 10.2, x + s, tennis.z + 10.2,
-          0.22, 0.05, '#eef0e2', 'paint', 0.078);
-      }
-      for (const s of [-6.4, 6.4]) {
-        dSegment(scene, 'tennisDetailLines', x - 4.1, tennis.z + s, x + 4.1, tennis.z + s,
-          0.22, 0.05, '#eef0e2', 'paint', 0.078);
-      }
-      dSegment(scene, 'tennisDetailLines', x, tennis.z - 6.4, x, tennis.z + 6.4,
-        0.2, 0.05, '#eef0e2', 'paint', 0.078);
-      for (const s of [-5, 5]) {
-        const gy = heightAt(x + s, tennis.z);
-        dAdd(scene, 'tennisNetPosts', 'cyl', 'metal', x + s, gy + 0.55, tennis.z,
-          0.16, 1.25, 0.16, yawQuat(0), '#20303a', gy - 0.04);
-      }
-      dBox(scene, 'tennisNetTapes', x, heightAt(x, tennis.z) + 1.16, tennis.z,
-        10, 0.1, 0.15, 0, '#f2f3ee');
+  const tennisCentres = CAMPUS_LAND
+    .filter((land) => land.kind === 'pitch')
+    .map((land) => polyBBox(land.poly))
+    .filter((box) => box[1] - box[0] < 20 && box[3] - box[2] < 30)
+    .map((box) => [(box[0] + box[1]) / 2, (box[2] + box[3]) / 2]);
+  for (const [x, z] of tennisCentres) {
+    for (const sOff of [-5.0, 5.0]) { // doubles sidelines
+      dSegment(scene, 'tennisDetailLines', x + sOff, z - 11.9, x + sOff, z + 11.9,
+        0.22, 0.05, '#eef0e2', 'paint', 0.078);
     }
+    for (const sOff of [-4.1, 4.1]) { // singles sidelines
+      dSegment(scene, 'tennisDetailLines', x + sOff, z - 11.9, x + sOff, z + 11.9,
+        0.18, 0.05, '#eef0e2', 'paint', 0.078);
+    }
+    for (const sOff of [-6.4, 6.4]) { // service lines
+      dSegment(scene, 'tennisDetailLines', x - 4.1, z + sOff, x + 4.1, z + sOff,
+        0.22, 0.05, '#eef0e2', 'paint', 0.078);
+    }
+    dSegment(scene, 'tennisDetailLines', x, z - 6.4, x, z + 6.4,
+      0.2, 0.05, '#eef0e2', 'paint', 0.078);
+    for (const sOff of [-5.7, 5.7]) {
+      const gy = heightAt(x + sOff, z);
+      dAdd(scene, 'tennisNetPosts', 'cyl', 'metal', x + sOff, gy + 0.55, z,
+        0.16, 1.25, 0.16, yawQuat(0), '#20303a', gy - 0.04);
+    }
+    dBox(scene, 'tennisNetTapes', x, heightAt(x, z) + 1.16, z,
+      11.4, 0.1, 0.15, 0, '#f2f3ee');
   }
-  const jannen = place('Jannen Field');
-  if (jannen) {
-    for (const s of [-1, 1]) {
-      dSegment(scene, 'baseballFoulLines', jannen.x, jannen.z + 17,
-        jannen.x + s * 44, jannen.z - 27, 0.3, 0.05, '#eef0e2', 'paint', 0.07);
-      const dx = jannen.x + s * 17; const dz = jannen.z + 13;
-      dBox(scene, 'dugoutSnowRoofs', dx, heightAt(dx, dz) + 2.82, dz,
-        11.3, 0.18, 3.3, s * 0.7, '#eef3f1');
+  // Diamond furniture for both fields, from the same NW-home geometry as
+  // addDiamond: foul lines east/south, bases, NW backstop, outfield fence
+  // along the real polygon arc, small bleachers and light masts.
+  const diamondDetail = (centre, basepath, foulEastX, foulSouthZ, bleacherAt) => {
+    const home = [centre.x - basepath / 2, centre.z - basepath / 2];
+    dSegment(scene, 'baseballFoulLines', home[0], home[1], foulEastX, home[1],
+      0.3, 0.05, '#eef0e2', 'paint', 0.07);
+    dSegment(scene, 'baseballFoulLines', home[0], home[1], home[0], foulSouthZ,
+      0.3, 0.05, '#eef0e2', 'paint', 0.07);
+    for (const [bx, bz] of [
+      home, [home[0] + basepath, home[1]],
+      [home[0] + basepath, home[1] + basepath], [home[0], home[1] + basepath],
+    ]) {
+      dGroundBox(scene, 'baseballBases', bx, bz, 0.62, 0.14, 0.62, 0.78, '#f2f3ee', 'std', 0.055);
     }
-    for (const [bx, bz] of [[0, 17], [13.4, 3.6], [0, -9.8], [-13.4, 3.6]]) {
-      dGroundBox(scene, 'baseballBases', jannen.x + bx, jannen.z + bz,
-        0.62, 0.14, 0.62, 0.78, '#f2f3ee', 'std', 0.055);
-    }
-    for (const s of [-6, -3, 0, 3, 6]) {
-      const gy = heightAt(jannen.x + s, jannen.z + 22.5);
-      dAdd(scene, 'backstopPosts', 'cyl', 'metal', jannen.x + s, gy + 1.8, jannen.z + 22.5,
+    // Backstop NW of home, diagonal across the corner.
+    for (let k = -2; k <= 2; k += 1) {
+      const px = home[0] - 4.5 + k * 2.1; const pz = home[1] - 4.5 - k * 2.1;
+      const gy = heightAt(px, pz);
+      dAdd(scene, 'backstopPosts', 'cyl', 'metal', px, gy + 1.8, pz,
         0.14, 3.7, 0.14, yawQuat(0), '#39444a', gy - 0.04);
     }
-    dBeam(scene, 'backstopRail', jannen.x - 6.4, heightAt(jannen.x, jannen.z + 22.5) + 3.6,
-      jannen.z + 22.5, jannen.x + 6.4, heightAt(jannen.x, jannen.z + 22.5) + 3.6,
-      jannen.z + 22.5, 0.07, '#39444a');
+    dBeam(scene, 'backstopRail',
+      home[0] - 8.7, heightAt(home[0], home[1]) + 3.6, home[1] - 0.3,
+      home[0] - 0.3, heightAt(home[0], home[1]) + 3.6, home[1] - 8.7,
+      0.07, '#39444a');
+    // Outfield fence along the SE arc of the real field polygon.
+    const field = CAMPUS_LAND.find(
+      (land) => land.kind === 'pitch' && pointInPoly(centre.x, centre.z, land.poly),
+    );
+    if (field) {
+      for (let i = 0; i < field.poly.length; i += 1) {
+        const [ax, az] = field.poly[i];
+        const [bx, bz] = field.poly[(i + 1) % field.poly.length];
+        const mx = (ax + bx) / 2; const mz = (az + bz) / 2;
+        if (Math.hypot(mx - home[0], mz - home[1]) < basepath * 2.4) continue;
+        if (mx < home[0] + 4 && mz < home[1] + basepath) continue;
+        dSegment(scene, 'outfieldFence', ax, az, bx, bz,
+          0.16, 1.15, '#2c5c40', 'std', 0.02);
+      }
+    }
+    // Three-row bleacher behind home, facing the diamond.
+    const [blx, blz] = bleacherAt;
+    for (let row = 0; row < 3; row += 1) {
+      dGroundBox(scene, 'fieldBleachers', blx, blz - row * 1.05,
+        12, 0.32 + row * 0.42, 0.95, 0, '#aeb8ba', 'std', 0.02);
+    }
+  };
+  const jannen = place('Jannen Field');
+  if (jannen) diamondDetail(jannen, 27.43, 80, 270, [2, 164]);
+  const softball = place('Softball Field');
+  if (softball) diamondDetail(softball, 18.29, 38, 355, [-8, 292]);
+  // Field light masts (toned heads, colliders) + Weaver bleacher.
+  const mastAt = (x, z, h = 18) => {
+    if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < 0.4) return;
+    const gy = heightAt(x, z);
+    dAdd(scene, 'fieldLightMasts', 'cyl', 'metal', x, gy + h / 2, z,
+      0.5, h, 0.5, yawQuat(0), '#39444a', gy - 0.04);
+    dBox(scene, 'fieldLightHeads', x, gy + h + 0.4, z, 2.6, 1.1, 0.4, 0, '#fff3cf');
+    addCollider(x, z, 0.55);
+  };
+  for (const [x, z] of [[-28, 172], [78, 176], [84, 252], [-24, 262]]) mastAt(x, z);
+  for (const [x, z] of [[-34, 296], [34, 300], [30, 348], [-34, 350]]) mastAt(x, z, 15);
+  for (const [x, z] of [[-142, 338], [-60, 338], [-142, 432], [-60, 432]]) mastAt(x, z);
+  for (const [x, z] of [[-146, 214], [-58, 214], [-146, 302], [-58, 302]]) mastAt(x, z);
+  for (const x of [-248, -200, -155]) mastAt(x, -92, 12);
+  for (let row = 0; row < 3; row += 1) { // Weaver west-side bleacher
+    dGroundBox(scene, 'fieldBleachers', -140 - row * 1.05, 386,
+      0.95, 0.32 + row * 0.42, 12, 0, '#aeb8ba', 'std', 0.02);
   }
+  // Golf furniture: flagstick + cup on every green, markers on every tee.
+  for (const land of CAMPUS_LAND.filter((l) => l.kind === 'green')) {
+    const [minX, maxX, minZ, maxZ] = polyBBox(land.poly);
+    let gx = (minX + maxX) / 2; let gz = (minZ + maxZ) / 2;
+    if (!pointInPoly(gx, gz, land.poly)) {
+      gx = land.poly[0][0]; gz = land.poly[0][1];
+    }
+    const gy = heightAt(gx, gz);
+    dAdd(scene, 'golfFlagsticks', 'cyl', 'metal', gx, gy + 1.05, gz,
+      0.07, 2.2, 0.07, yawQuat(0), '#f2f3ee', gy - 0.03);
+    dBox(scene, 'golfFlags', gx + 0.42, gy + 1.95, gz, 0.85, 0.5, 0.05, 0, '#c23b47');
+    dAdd(scene, 'golfCups', 'disc', 'paint', gx, gy + 0.045, gz,
+      0.42, 1, 0.42, slopeQuaternion(gx, gz, 0), '#2c3a2e', gy + 0.045);
+  }
+  for (const land of CAMPUS_LAND.filter((l) => l.kind === 'tee')) {
+    const [minX, maxX, minZ, maxZ] = polyBBox(land.poly);
+    const tx = (minX + maxX) / 2; const tz = (minZ + maxZ) / 2;
+    if (!pointInPoly(tx, tz, land.poly)) continue;
+    for (const [dx, color] of [[-2.2, '#f2f3ee'], [2.2, '#3586a3']]) {
+      const gy = heightAt(tx + dx, tz);
+      dAdd(scene, 'golfTeeMarkers', 'sphere', 'std', tx + dx, gy + 0.22, tz,
+        0.45, 0.45, 0.45, yawQuat(0), color, gy - 0.03);
+    }
+  }
+
 }
 
 // Drape everything built on the flat plane onto the real terrain:
@@ -2915,9 +4741,12 @@ const HERO_VEHICLES = [
   { url: 'https://cdn.jsdelivr.net/gh/KenneyNL/Starter-Kit-Racing@main/models/vehicle-truck-yellow.glb', scale: 2.2, spots: [[-320, -40, 0.9]] },
   { url: 'https://cdn.jsdelivr.net/gh/KenneyNL/Starter-Kit-Racing@main/models/vehicle-motorcycle.glb', scale: 2.0, spots: [[356, -150, 0.3], [140, -44, -0.8]] },
 ];
-function addHeroVehicles(scene) {
-  // Showcase targets snap to the nearest validated parking stall so hero
-  // cars never sit on grass, a road, or inside a building.
+// Showcase targets snap to the nearest validated parking stall so hero
+// cars never sit on grass, a road, or inside a building. Resolved once
+// (static data) and shared with the fleet, which reserves these stalls.
+let HERO_SPOTS_CACHE = null;
+function resolveHeroSpots() {
+  if (HERO_SPOTS_CACHE) return HERO_SPOTS_CACHE;
   const candidates = parkingSpots(null, 1);
   const used = new Set();
   const resolve = ([tx, tz, yaw]) => {
@@ -2933,8 +4762,13 @@ function addHeroVehicles(scene) {
     const flip = Math.abs(((yaw - best.heading) % Math.PI + Math.PI) % Math.PI) > Math.PI / 2;
     return [best.x, best.z, best.heading + (flip ? Math.PI : 0)];
   };
-  for (const vehicle of HERO_VEHICLES) {
-    const spots = vehicle.spots.map(resolve);
+  HERO_SPOTS_CACHE = HERO_VEHICLES.map((vehicle) => vehicle.spots.map(resolve));
+  return HERO_SPOTS_CACHE;
+}
+function addHeroVehicles(scene) {
+  const resolved = resolveHeroSpots();
+  HERO_VEHICLES.forEach((vehicle, vi) => {
+    const spots = resolved[vi];
     for (const [x, z, yaw] of spots) {
       addCollider(x, z, 2.2);
       if (PLACEMENT) PLACEMENT.hero.push([x, z, yaw]);
@@ -2957,14 +4791,19 @@ function addHeroVehicles(scene) {
         scene.add(model);
       }
     }, undefined, () => { /* offline: procedural fleet only */ });
-  }
+  });
 }
 
 export function createWorld(scene) {
   PROP_COLLIDERS = [];
   DETAIL = null;
-  ENTRANCES = []; LAMP_POSITIONS = []; CROSSINGS = [];
-  PLACEMENT = { cars: [], hero: [], trees: [], lamps: [], signs: [], labels: [] };
+  ENTRANCES = []; LAMP_POSITIONS = []; CROSSINGS = []; BANNER_LAMP_KEYS = new Set();
+  PLACEMENT = {
+    cars: [], hero: [], trees: [], lamps: [], signs: [], labels: [],
+    entrances: [], crosswalks: [], lotSigns: [], pitchMarkings: [],
+    diamonds: [], tennisCourts: [], banners: [], ornamentalPines: [],
+    railCrossings: [], stadium: null,
+  };
   scene.userData.placement = PLACEMENT;
   const collisions = [];
   const locationLabels = [];
@@ -3004,7 +4843,7 @@ export function createWorld(scene) {
   // path or a marked sport surface.
   const ground = new THREE.Mesh(
     groundGeo,
-    new THREE.MeshStandardMaterial({ map: groundTexture(), roughness: 1 }),
+    groundMat(),
   );
   ground.userData.noDrape = true;
   tag(ground, 'baseGround');
@@ -3029,6 +4868,7 @@ export function createWorld(scene) {
   addParkingLines(scene);
   addKenneyFleet(scene);
   addHeroVehicles(scene);
+  addLotSigns(scene); // after cars, so signs keep clear of parked vehicles
   addTrees(scene);
   addLampsAndBanners(scene);
   addCampusDetail(scene);
@@ -3036,10 +4876,12 @@ export function createWorld(scene) {
 
   for (const lot of PARKING_AREAS) {
     const label = makeLabel(lot.name.toUpperCase(), '#dfe8ea', 11);
-    label.position.set(lot.x, 5.5, lot.z);
+    label.position.set(lot.x, heightAt(lot.x, lot.z) + 5.5, lot.z);
     label.visible = false;
     scene.add(label);
-    locationLabels.push({ sprite: label, x: lot.x, z: lot.z, name: lot.name });
+    locationLabels.push({
+      sprite: label, x: lot.x, z: lot.z, name: lot.name, isLot: true,
+    });
   }
   for (const place of CAMPUS_LOCATIONS) {
     if (place.kind === 'parking') continue;
@@ -3062,22 +4904,50 @@ export function createWorld(scene) {
             ...nearest.b.poly.map(([x, z]) => [(x + nearest.cx) / 2, (z + nearest.cz) / 2]),
           ];
           const inside = candidates.find(([x, z]) => pointInPoly(x, z, nearest.b.poly));
-          if (inside) [lx, lz] = inside;
+          // Cap relocation at 15 m: Best Hall's label used to jump 67.7 m
+          // and Quest's 23.7 m onto somebody else's building.
+          if (inside && Math.hypot(inside[0] - lx, inside[1] - lz) <= 15) {
+            [lx, lz] = inside;
+          }
         }
       }
     }
     const label = makeLabel(place.label, '#f7dfb2', Math.max(15, Math.min(30, place.w * 0.55)));
-    label.position.set(lx, (place.h || 8) + 6, lz);
+    // Label height from real terrain + roof ridge, not absolute place.h:
+    // Moss/Quest/Furth labels sat below their ridges, James/Best floated
+    // 10-12 m above theirs.
+    let labelY;
+    if (place.kind === 'building') {
+      const matches = BUILDINGS.filter((b) => b.name === place.name);
+      if (matches.length) {
+        labelY = Math.max(...matches.map((b) => {
+          const override = roofOverrideFor(b);
+          const pitchedRoofTop = override
+            ? override[2] === 'pitched' || override[2] === 'gable'
+            : PITCHED.has(b.cat);
+          return buildingBaseY(b) + buildingHeight(b) + (pitchedRoofTop ? 4.6 : 0);
+        })) + 3.5;
+      } else {
+        labelY = heightAt(lx, lz) + (place.h || 8) + 3.5;
+      }
+    } else {
+      labelY = heightAt(lx, lz) + 6;
+    }
+    label.position.set(lx, labelY, lz);
     label.visible = false;
     tag(label, 'locationLabel');
     scene.add(label);
     locationLabels.push({ sprite: label, x: lx, z: lz, name: place.name });
-    PLACEMENT.labels.push({ name: place.name, x: lx, z: lz });
+    PLACEMENT.labels.push({ name: place.name, x: lx, z: lz, y: labelY });
   }
 
-  // Brick entrance sign with gold letters and red flower bed.
+  // Brick entrance sign with gold letters and red flower bed, at the
+  // University Avenue entrance facing north toward Maumee traffic.
   const entrySign = new THREE.Group();
-  const signBase = new THREE.Mesh(new THREE.BoxGeometry(17, 3.6, 0.9), mat('#8a4f3d'));
+  const signBase = new THREE.Mesh(new THREE.BoxGeometry(17, 3.6, 0.9),
+    new THREE.MeshStandardMaterial({
+      ...facadeMaps('#b65a4a', 'brick'), roughness: 0.95, bumpScale: 0.05,
+    }));
   signBase.position.y = 1.82;
   signBase.castShadow = true;
   entrySign.add(signBase);
@@ -3087,7 +4957,7 @@ export function createWorld(scene) {
   const flowers = new THREE.Mesh(new THREE.BoxGeometry(17, 0.55, 1.7), mat('#a52a30'));
   flowers.position.set(0, 0.32, 1.5);
   entrySign.add(flowers);
-  const signSnow = new THREE.Mesh(new THREE.BoxGeometry(17.4, 0.35, 1.2), mat('#eef3f1'));
+  const signSnow = new THREE.Mesh(new THREE.BoxGeometry(17.4, 0.35, 1.2), mat('#edf2f7'));
   signSnow.position.y = 3.8;
   entrySign.add(signSnow);
   const entryY = terrainRange([
@@ -3095,13 +4965,14 @@ export function createWorld(scene) {
     [ENTRY_SIGN_POSITION.x + 8.5, ENTRY_SIGN_POSITION.z],
   ]).min - 0.03;
   entrySign.position.set(ENTRY_SIGN_POSITION.x, entryY, ENTRY_SIGN_POSITION.z);
+  entrySign.rotation.y = Math.PI; // flower bed + face toward Maumee (north)
   entrySign.userData.noDrape = true;
   tag(entrySign, 'entrySign');
   scene.add(entrySign);
   for (const dx of [-6, 0, 6]) addCollider(ENTRY_SIGN_POSITION.x + dx, ENTRY_SIGN_POSITION.z, 1.6);
   stringLights(scene,
-    new THREE.Vector3(ENTRY_SIGN_POSITION.x - 8.5, entryY + 4.05, ENTRY_SIGN_POSITION.z + 0.8),
-    new THREE.Vector3(ENTRY_SIGN_POSITION.x + 8.5, entryY + 4.05, ENTRY_SIGN_POSITION.z + 0.8), 0.9, 16);
+    new THREE.Vector3(ENTRY_SIGN_POSITION.x - 8.5, entryY + 4.05, ENTRY_SIGN_POSITION.z - 0.8),
+    new THREE.Vector3(ENTRY_SIGN_POSITION.x + 8.5, entryY + 4.05, ENTRY_SIGN_POSITION.z - 0.8), 0.9, 16);
 
   const ringGeo = new THREE.RingGeometry(6.4, 7.5, 48);
   ringGeo.rotateX(-Math.PI / 2);
@@ -3114,7 +4985,7 @@ export function createWorld(scene) {
   }
   const ring = new THREE.Mesh(
     ringGeo,
-    new THREE.MeshBasicMaterial({ color: '#f1c56b', side: THREE.DoubleSide, transparent: true, opacity: 0.92 }),
+    new THREE.MeshBasicMaterial({ color: '#e8c766', side: THREE.DoubleSide, transparent: true, opacity: 0.75 }),
   );
   ring.position.set(DELIVERY_POINT.x, 0, DELIVERY_POINT.z);
   ring.userData.noDrape = true;
@@ -3125,7 +4996,7 @@ export function createWorld(scene) {
   scene.add(goalMarker);
   addTree(scene, DELIVERY_POINT.x + 11, DELIVERY_POINT.z + 4, 1.7, true);
 
-  const boundaryMat = mat('#4e6e42', { transparent: true, opacity: 0.55 });
+  const boundaryMat = mat('#5c8a4e', { transparent: true, opacity: 0.55 });
   const boundarySegments = [];
   for (const x of [-GAME_CONFIG.world.boundary, GAME_CONFIG.world.boundary]) {
     for (let z = -GAME_CONFIG.world.depthBoundary; z < GAME_CONFIG.world.depthBoundary; z += 16) {
@@ -3197,11 +5068,11 @@ function addTree(scene, x, z, scale = 1, festive = false) {
     group.add(cone);
   }
   if (festive) {
-    const star = new THREE.Mesh(new THREE.OctahedronGeometry(0.42 * scale), mat('#ffd66b', { emissive: '#8a5c12', emissiveIntensity: 0.65 }));
+    const star = new THREE.Mesh(new THREE.OctahedronGeometry(0.42 * scale), mat('#f2d98c', { emissive: '#8a5c12', emissiveIntensity: 0.5 }));
     star.position.y = 4.0 * scale;
     group.add(star);
     for (let i = 0; i < 8; i += 1) {
-      const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.12 * scale, 8, 8), mat(i % 2 ? '#ec6e62' : '#f3d46d', { emissive: i % 2 ? '#8c1d18' : '#9b7418', emissiveIntensity: 0.6 }));
+      const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.12 * scale, 8, 8), mat(i % 2 ? '#ec6e62' : '#f2d98c', { emissive: i % 2 ? '#8c1d18' : '#9b7418', emissiveIntensity: 0.45 }));
       const angle = i * Math.PI * 0.78;
       bulb.position.set(Math.cos(angle) * (0.85 - (i % 3) * 0.12) * scale, (1.4 + (i % 4) * 0.55) * scale, Math.sin(angle) * (0.85 - (i % 3) * 0.12) * scale);
       group.add(bulb);
@@ -3248,10 +5119,10 @@ export function createKiskoShrine(scene, x, z, index) {
   const base = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 1.05, 0.5, 7), mat('#36424b', { metalness: 0.45, roughness: 0.45 }));
   base.position.y = 0.25;
   group.add(base);
-  const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.85, 0), mat(index % 2 ? '#74d5d4' : '#b38be8', { emissive: index % 2 ? '#1d777b' : '#50237d', emissiveIntensity: 1.1, metalness: 0.1, roughness: 0.25 }));
+  const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.85, 0), mat(index % 2 ? '#7bbbd0' : '#a58bc2', { emissive: index % 2 ? '#1d777b' : '#50237d', emissiveIntensity: 0.65, metalness: 0.1, roughness: 0.25 }));
   crystal.position.y = 1.8;
   group.add(crystal);
-  const halo = new THREE.Mesh(new THREE.TorusGeometry(1.3, 0.05, 8, 32), new THREE.MeshBasicMaterial({ color: '#8cdbd6', transparent: true, opacity: 0.65 }));
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(1.3, 0.05, 8, 32), new THREE.MeshBasicMaterial({ color: '#7bbbd0', transparent: true, opacity: 0.45 }));
   halo.rotation.x = Math.PI / 2;
   halo.position.y = 0.08;
   group.add(halo);

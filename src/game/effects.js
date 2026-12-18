@@ -1,54 +1,73 @@
-// AREA 5+6 — UI/HUD + EFFECTS/ATMOSPHERE (no Game.js edits in this pass).
+// AREA 5 — EFFECTS / ATMOSPHERE (fenced file; Game.js call sites unchanged).
 //
-// WIRING FOR THE COORDINATOR (Game.js owner) — 4 small hooks, all optional
-// and independent; nothing here runs until wired, except the menu snowfall
-// which src/ui/app.js already mounts:
-//
-//   import { createSnowfall, attachTreeGlow, attachShrineGlow,
-//            applyDuskAmbience } from './effects.js';
-//
-//   // 1) Snowfall — replaces createSnow()/updateSnow(). The old system put
-//   //    850 flakes over the whole 1280x1072 m campus (~0.0006/m^2, nearly
-//   //    invisible). This one keeps a capped cloud in a 190x190 m box that
-//   //    wraps around the player, so flakes are actually seen near camera.
-//   this.snowfall = createSnowfall();              // 1200 desktop / 550 small
+// Already wired in Game.js (v0.23.2) and kept API-identical here:
+//   this.snowfall = createSnowfall();
 //   this.scene.add(this.snowfall.points);
-//   //    in frame(), instead of this.updateSnow(delta):
 //   this.snowfall.update(delta, this.elapsed, this.playerGroup.position);
-//   //    in dispose(): this.snowfall.dispose(this.scene);
+//   this.treeGlow = attachTreeGlow(this.tree);            // .update(elapsed)
+//   this.shrineGlows = shrines.map((s, i) => attachShrineGlow(s.group, i));
+//   createMenuSnowfall(...) in src/ui/app.js.
 //
-//   // 2) Tree / shrine glow pulse — soft radial sprites, opacity capped at
-//   //    0.26, NormalBlending, NO bloom and NO additive glare (user rule).
-//   this.treeGlow = attachTreeGlow(this.tree);
-//   this.shrineGlows = this.shrines.map((s, i) => attachShrineGlow(s.group, i));
-//   //    in frame(): this.treeGlow.update(this.elapsed);
-//   //    this.shrineGlows.forEach((g, i) => { if (!this.shrinePositions[i].collected) g.update(this.elapsed); });
-//   //    (collected shrines already hide their whole group, glow included.)
+// What rides those existing calls (no Game.js edit needed):
+//   * Snowfall is now two layers: a far 190 m wrap box plus a dense near
+//     46 m box around the player, so flakes are actually visible near the
+//     camera instead of diluted over the whole campus. Y wraps relative
+//     to the player's ground height (terrain is not flat y=0).
+//   * Footprints in snow and breath puffs spawn from the player position
+//     already passed to snowfall.update(). Facing is inferred from the
+//     movement direction (the API carries no rotation), so breath starts
+//     after the player first moves, and crouch head-height is not known.
+//   * Tree/shrine glow gains slow ambient motes (gold / crystal colours).
+//     Opacity is hard-capped (see EFFECT_CAPS): NormalBlending, no bloom,
+//     no additive glare — the user's no-blinding-light rule.
 //
-//   // 3) Dusk ambience OPTION (off by default; call only if wanted):
-//   this.dusk = applyDuskAmbience(this.scene, { sun, hemisphere, renderer: this.renderer });
-//   this.dusk.setAmount(1);   // 0 = current daylight exactly, 1 = full dusk
-//   //    this.dusk.restore() returns every value to the pre-call original.
+// Window shatter: Game.js shootWindow() still runs its own 14-shard burst
+// (Window Panic untouched and working). createWindowShatter() below is a
+// pooled, allocation-free 18-shard drop-in for the Game.js owner:
+//   import { createWindowShatter } from './effects.js';
+//   this.shatters.push(createWindowShatter(this.scene,
+//     { x: target.x, y: target.y, z: target.z }, target.color));
+//   // in updateMode(), replacing the this.shards loop:
+//   this.shatters = this.shatters.filter((s) => s.update(delta));
+// Until that swap is made, shatter visuals in-game are unchanged.
 //
-//   // 4) Window shatter already exists in Game.js shootWindow() (14 tetra
-//   //    shards, 0.9 s life, gravity in updateMode). createWindowShatter()
-//   //    below is an optional drop-in with 18 shards + fade-out if wanted.
-//
-// Perf caps: snowfall hard-capped at 1400 points (700 on small/coarse
-// screens), one draw call, no per-frame allocation. Menu snow capped at
-// 80 flakes (40 small), DPR capped at 1.5, paused while the menu is hidden,
-// and disabled under prefers-reduced-motion.
+// Perf guards: every system is pooled/preallocated at creation, counts are
+// hard-capped below, and hot loops do no allocation (typed arrays + reused
+// temp objects only).
 
 import * as THREE from 'three';
 
 export const SNOW_CAPS = Object.freeze({
-  desktop: 1200,
-  small: 550,
+  desktop: 1300, // total flakes, far + near layers
+  small: 600,
   hardMax: 1400,
   smallHardMax: 700,
-  boxWidth: 190, // metres, centred on the focus (player)
+  boxWidth: 190, // far layer, metres, centred on the focus (player)
   boxDepth: 190,
   boxHeight: 42,
+  nearBoxWidth: 46, // near layer: where the camera actually looks
+  nearBoxDepth: 46,
+  nearBoxHeight: 20,
+  nearShare: 0.31, // fraction of the total count in the near layer
+});
+
+export const EFFECT_CAPS = Object.freeze({
+  footprintPoolDesktop: 120,
+  footprintPoolSmall: 64,
+  footprintLifeSeconds: 16,
+  footprintOpacity: 0.6, // x texture alpha (<=0.55) => peak ~0.33
+  breathPoolDesktop: 10,
+  breathPoolSmall: 6,
+  breathMaxOpacity: 0.15,
+  breathLifeSeconds: 1.5,
+  treeMotes: 56,
+  shrineMotes: 24, // per shrine (3 shrines)
+  moteMaxOpacity: 0.36,
+  glowMaxOpacity: 0.26, // base + pulse can never exceed this
+  shatterShardsPerBurst: 18,
+  shatterMaxBursts: 4, // pooled: <= 72 shard meshes ever
+  shatterMaxOpacity: 0.92,
+  shatterEmissiveCap: 0.35,
 });
 
 export function prefersReducedMotion() {
@@ -82,24 +101,28 @@ function radialTexture(innerAlpha = 1) {
   return texture;
 }
 
-/**
- * Local, player-following snowfall (single THREE.Points draw call).
- * @param {{count?:number, boxWidth?:number, boxDepth?:number, boxHeight?:number,
- *          size?:number, opacity?:number, windX?:number}} [options]
- * @returns {{points:THREE.Points, count:number,
- *            update:(delta:number, elapsed:number, focus?:{x:number,z:number})=>void,
- *            dispose:(scene?:THREE.Scene)=>void}}
- */
-export function createSnowfall(options = {}) {
-  const small = isSmallScreen();
-  const cap = small ? SNOW_CAPS.smallHardMax : SNOW_CAPS.hardMax;
-  const requested = options.count ?? (small ? SNOW_CAPS.small : SNOW_CAPS.desktop);
-  const count = Math.max(0, Math.min(cap, Math.floor(requested)));
-  const boxWidth = options.boxWidth ?? SNOW_CAPS.boxWidth;
-  const boxDepth = options.boxDepth ?? SNOW_CAPS.boxDepth;
-  const boxHeight = options.boxHeight ?? SNOW_CAPS.boxHeight;
-  const windX = options.windX ?? 0.35; // gentle sideways drift, m/s
+// Boot-print alpha shape: toe pad + heel, soft edges. Drawn dark slate so
+// it reads as pressed/shadowed snow on grass, road and snow alike.
+function footprintTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = 'rgba(38,52,64,0.55)';
+  ctx.beginPath(); // toe / forefoot (top of canvas = forward)
+  ctx.ellipse(32, 34, 17, 30, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath(); // heel
+  ctx.ellipse(32, 98, 14, 20, 0, 0, Math.PI * 2);
+  ctx.fill();
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
 
+// One Points layer of the snowfall. All state in typed arrays; update()
+// writes positions in place and allocates nothing.
+function createSnowLayer({ count, boxWidth, boxDepth, boxHeight, size, opacity, texture }) {
   const positions = new Float32Array(count * 3);
   const fallSpeed = new Float32Array(count);
   const swayPhase = new Float32Array(count);
@@ -118,10 +141,10 @@ export function createSnowfall(options = {}) {
   geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), Math.max(boxWidth, boxDepth));
   const material = new THREE.PointsMaterial({
     color: '#f7fbfc',
-    size: options.size ?? 0.34,
-    map: radialTexture(0.95),
+    size,
+    map: texture,
     transparent: true,
-    opacity: options.opacity ?? 0.82,
+    opacity,
     depthWrite: false,
     sizeAttenuation: true,
     // NormalBlending on purpose: additive snow reads as glare (user rule).
@@ -130,59 +153,379 @@ export function createSnowfall(options = {}) {
   const points = new THREE.Points(geometry, material);
   points.frustumCulled = false;
   points.renderOrder = 5;
-
   const halfW = boxWidth / 2;
   const halfD = boxDepth / 2;
-  // Wrap a coordinate into [centre-half, centre+half) with no allocation.
-  const wrap = (value, centre, half) => {
-    const span = half * 2;
-    let rel = (value - centre + half) % span;
-    if (rel < 0) rel += span;
-    return centre - half + rel;
+
+  return {
+    points,
+    count,
+    // Wrap into [centre-half, centre+half). Branch wrap for the common
+    // case; modulo fallback after a teleport leaves flakes far outside.
+    update(dt, elapsed, cx, groundY, cz, windX) {
+      for (let i = 0; i < count; i += 1) {
+        const j = i * 3;
+        let y = positions[j + 1] - fallSpeed[i] * dt;
+        const floorY = groundY - 1;
+        if (y < floorY) y += boxHeight;
+        else if (y > floorY + boxHeight) y = floorY + ((y - floorY) % boxHeight);
+        positions[j + 1] = y;
+
+        let x = positions[j] + (windX + Math.sin(elapsed * 0.9 + swayPhase[i]) * swayAmp[i]) * dt;
+        if (x > cx + halfW) x -= boxWidth;
+        else if (x < cx - halfW) x += boxWidth;
+        if (x > cx + halfW || x < cx - halfW) {
+          x = cx - halfW + (((x - cx + halfW) % boxWidth) + boxWidth) % boxWidth;
+        }
+        positions[j] = x;
+
+        let z = positions[j + 2] + Math.cos(elapsed * 0.7 + swayPhase[i]) * swayAmp[i] * 0.6 * dt;
+        if (z > cz + halfD) z -= boxDepth;
+        else if (z < cz - halfD) z += boxDepth;
+        if (z > cz + halfD || z < cz - halfD) {
+          z = cz - halfD + (((z - cz + halfD) % boxDepth) + boxDepth) % boxDepth;
+        }
+        positions[j + 2] = z;
+      }
+      geometry.attributes.position.needsUpdate = true;
+    },
+    dispose() {
+      geometry.dispose();
+      material.dispose(); // shared texture disposed by the owner, once
+    },
+  };
+}
+
+/**
+ * Player-following snowfall (2 Points draw calls) + pooled footprints and
+ * breath puffs driven by the same per-frame player position.
+ * @param {{count?:number, boxWidth?:number, boxDepth?:number, boxHeight?:number,
+ *          size?:number, opacity?:number, windX?:number}} [options]
+ * @returns {{points:THREE.Points, count:number, stats:object,
+ *            update:(delta:number, elapsed:number, focus?:{x:number,y?:number,z:number})=>void,
+ *            dispose:(scene?:THREE.Scene)=>void}}
+ */
+export function createSnowfall(options = {}) {
+  const small = isSmallScreen();
+  const cap = small ? SNOW_CAPS.smallHardMax : SNOW_CAPS.hardMax;
+  const requested = options.count ?? (small ? SNOW_CAPS.small : SNOW_CAPS.desktop);
+  const count = Math.max(0, Math.min(cap, Math.floor(requested)));
+  const nearCount = Math.round(count * SNOW_CAPS.nearShare);
+  const farCount = count - nearCount;
+  const windBase = options.windX ?? 0.35; // gentle sideways drift, m/s
+
+  const texture = radialTexture(0.95);
+  const far = createSnowLayer({
+    count: farCount,
+    boxWidth: options.boxWidth ?? SNOW_CAPS.boxWidth,
+    boxDepth: options.boxDepth ?? SNOW_CAPS.boxDepth,
+    boxHeight: options.boxHeight ?? SNOW_CAPS.boxHeight,
+    size: options.size ?? 0.34,
+    opacity: options.opacity ?? 0.78,
+    texture,
+  });
+  const near = createSnowLayer({
+    count: nearCount,
+    boxWidth: SNOW_CAPS.nearBoxWidth,
+    boxDepth: SNOW_CAPS.nearBoxDepth,
+    boxHeight: SNOW_CAPS.nearBoxHeight,
+    size: 0.17, // small + faint: flakes pass close to the third-person camera
+    opacity: 0.5,
+    texture,
+  });
+  const points = far.points;
+  points.add(near.points);
+
+  // ---- Footprints: one InstancedMesh ring buffer, 1 draw call ----
+  const printPool = small ? EFFECT_CAPS.footprintPoolSmall : EFFECT_CAPS.footprintPoolDesktop;
+  const printGeo = new THREE.PlaneGeometry(0.15, 0.34);
+  printGeo.rotateX(-Math.PI / 2); // lie flat; texture toe points to -Z
+  const printTex = footprintTexture();
+  const printMat = new THREE.MeshBasicMaterial({
+    map: printTex,
+    transparent: true,
+    opacity: EFFECT_CAPS.footprintOpacity,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+  const printMesh = new THREE.InstancedMesh(printGeo, printMat, printPool);
+  printMesh.frustumCulled = false;
+  printMesh.renderOrder = 2;
+  printMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  const printData = new Float32Array(printPool * 5); // x, y, z, yaw, age
+  const printAge = new Float32Array(printPool).fill(Infinity);
+  let printCursor = 0;
+  let printsAlive = 0;
+  // Reused temps: composing instance matrices allocates nothing.
+  const tmpMatrix = new THREE.Matrix4();
+  const tmpQuat = new THREE.Quaternion();
+  const tmpEuler = new THREE.Euler();
+  const tmpPos = new THREE.Vector3();
+  const tmpScale = new THREE.Vector3();
+  const writePrint = (i, scale) => {
+    const j = i * 5;
+    tmpEuler.set(0, printData[j + 3], 0);
+    tmpQuat.setFromEuler(tmpEuler);
+    tmpPos.set(printData[j], printData[j + 1], printData[j + 2]);
+    tmpScale.set(scale, 1, scale);
+    tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
+    printMesh.setMatrixAt(i, tmpMatrix);
+  };
+  for (let i = 0; i < printPool; i += 1) {
+    printData[i * 5 + 1] = -100; // parked underground until first used
+    writePrint(i, 0.001);
+  }
+  printMesh.instanceMatrix.needsUpdate = true;
+  points.add(printMesh);
+
+  // ---- Breath puffs: pooled sprites, at most ~1 visible at a time ----
+  const breathPool = small ? EFFECT_CAPS.breathPoolSmall : EFFECT_CAPS.breathPoolDesktop;
+  const breathTex = radialTexture(0.85);
+  const breath = [];
+  for (let i = 0; i < breathPool; i += 1) {
+    const material = new THREE.SpriteMaterial({
+      map: breathTex,
+      color: '#eef6f8',
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+    });
+    const sprite = new THREE.Sprite(material);
+    sprite.visible = false;
+    sprite.frustumCulled = false;
+    sprite.renderOrder = 6;
+    points.add(sprite);
+    breath.push({ sprite, material, age: Infinity, vx: 0, vz: 0 });
+  }
+  let breathCursor = 0;
+  let breathTimer = 1.2; // first puff shortly after spawn, once facing known
+
+  // Player tracking state (from focus positions only; no rotation in API).
+  let hasPrev = false;
+  let prevX = 0;
+  let prevZ = 0;
+  let groundY = 0;
+  let faceX = 0;
+  let faceZ = -1;
+  let hasFacing = false;
+  let strideAcc = 0;
+  let stepSide = 1;
+
+  const stats = {
+    farFlakes: farCount,
+    nearFlakes: nearCount,
+    totalFlakes: count,
+    footprintPool: printPool,
+    breathPool,
+    get footprintsAlive() { return printsAlive; },
+    get breathVisible() { return breath.reduce((n, b) => n + (b.sprite.visible ? 1 : 0), 0); },
   };
 
   return {
     points,
     count,
+    stats,
     update(delta, elapsed, focus) {
-      if (!count || delta <= 0) return;
+      if (delta <= 0) return;
+      const dt = Math.min(delta, 0.05);
       const cx = focus?.x ?? 0;
       const cz = focus?.z ?? 0;
-      const dt = Math.min(delta, 0.05);
-      for (let i = 0; i < count; i += 1) {
-        const j = i * 3;
-        let y = positions[j + 1] - fallSpeed[i] * dt;
-        if (y < 0) y += boxHeight;
-        positions[j + 1] = y;
-        positions[j] = wrap(
-          positions[j] + (windX + Math.sin(elapsed * 0.9 + swayPhase[i]) * swayAmp[i]) * dt,
-          cx, halfW,
-        );
-        positions[j + 2] = wrap(
-          positions[j + 2] + Math.cos(elapsed * 0.7 + swayPhase[i]) * swayAmp[i] * 0.6 * dt,
-          cz, halfD,
-        );
+      const focusY = focus?.y ?? 0;
+
+      // Ground estimate: follow focus.y down instantly and up only at
+      // walking-slope rates (<0.045 m/frame); a jump rises ~0.09 m/frame
+      // initially, so prints stay on the ground instead of floating.
+      let teleported = false;
+      let speed = 0;
+      let moveX = 0;
+      let moveZ = 0;
+      if (focus && hasPrev) {
+        moveX = cx - prevX;
+        moveZ = cz - prevZ;
+        const step = Math.hypot(moveX, moveZ);
+        teleported = step > 3;
+        speed = step / dt;
+        if (teleported) {
+          groundY = focusY;
+          strideAcc = 0;
+        } else if (focusY <= groundY || focusY - groundY < 0.045) {
+          groundY = focusY;
+        }
+        if (!teleported && step > 0.001) {
+          faceX = moveX / step;
+          faceZ = moveZ / step;
+          hasFacing = true;
+        }
+      } else if (focus) {
+        groundY = focusY;
       }
-      geometry.attributes.position.needsUpdate = true;
+      if (focus) { prevX = cx; prevZ = cz; hasPrev = true; }
+      const grounded = focus && (focusY - groundY) < 0.12;
+
+      // Slow wind gusts, shared by both layers (one sin per frame).
+      const windX = windBase * (1 + 0.55 * Math.sin(elapsed * 0.23) + 0.25 * Math.sin(elapsed * 0.71 + 1.7));
+      if (farCount) far.update(dt, elapsed, cx, groundY, cz, windX);
+      if (nearCount) near.update(dt, elapsed, cx, groundY, cz, windX);
+
+      // Footprints: one per stride, alternating sides, only while
+      // grounded and actually moving (walk 4.6 m/s, sprint 7.0 m/s).
+      if (focus && grounded && !teleported && speed > 0.8 && speed < 11) {
+        strideAcc += Math.hypot(moveX, moveZ);
+        const stride = speed > 5.5 ? 0.95 : 0.7;
+        if (strideAcc >= stride) {
+          strideAcc = 0;
+          stepSide = -stepSide;
+          const i = printCursor;
+          printCursor = (printCursor + 1) % printPool;
+          const j = i * 5;
+          // Lateral offset perpendicular to travel, toe along travel.
+          printData[j] = cx + faceZ * 0.11 * stepSide;
+          printData[j + 1] = groundY + 0.03;
+          printData[j + 2] = cz - faceX * 0.11 * stepSide;
+          printData[j + 3] = Math.atan2(-faceX, -faceZ); // -Z-forward yaw
+          printAge[i] = 0;
+          writePrint(i, 1);
+          printMesh.instanceMatrix.needsUpdate = true;
+        }
+      }
+      // Age prints; shrink away over the last 3 s (melting into the snow)
+      // instead of popping out. Only alive prints are touched.
+      printsAlive = 0;
+      let printsDirty = false;
+      for (let i = 0; i < printPool; i += 1) {
+        if (printAge[i] === Infinity) continue;
+        printAge[i] += dt;
+        if (printAge[i] >= EFFECT_CAPS.footprintLifeSeconds) {
+          printAge[i] = Infinity;
+          printData[i * 5 + 1] = -100;
+          writePrint(i, 0.001);
+          printsDirty = true;
+        } else {
+          printsAlive += 1;
+          const fade = EFFECT_CAPS.footprintLifeSeconds - printAge[i];
+          if (fade < 3) {
+            writePrint(i, Math.max(0.001, fade / 3));
+            printsDirty = true;
+          }
+        }
+      }
+      if (printsDirty) printMesh.instanceMatrix.needsUpdate = true;
+
+      // Breath: a soft puff every ~2.6 s (1.8 s when sprinting), drifting
+      // forward from head height, expanding and fading. Peak opacity is
+      // capped at 0.15 — visible in cold air, never a cloud.
+      if (focus && hasFacing && !teleported) {
+        breathTimer -= dt;
+        if (breathTimer <= 0) {
+          breathTimer = speed > 5.5 ? 1.8 : 2.6;
+          const puff = breath[breathCursor];
+          breathCursor = (breathCursor + 1) % breathPool;
+          puff.age = 0;
+          puff.vx = faceX * 0.55 + windX * 0.35;
+          puff.vz = faceZ * 0.55;
+          puff.sprite.position.set(cx + faceX * 0.34, groundY + 1.52, cz + faceZ * 0.34);
+          puff.sprite.visible = true;
+        }
+      }
+      for (const puff of breath) {
+        if (!puff.sprite.visible) continue;
+        puff.age += dt;
+        const t = puff.age / EFFECT_CAPS.breathLifeSeconds;
+        if (t >= 1) {
+          puff.sprite.visible = false;
+          puff.material.opacity = 0;
+          continue;
+        }
+        puff.sprite.position.x += puff.vx * dt;
+        puff.sprite.position.z += puff.vz * dt;
+        puff.sprite.position.y += 0.12 * dt;
+        const scale = 0.18 + 0.42 * t;
+        puff.sprite.scale.set(scale, scale * 0.82, 1);
+        // Fade in fast, out slow; sin curve peaks mid-life at the cap.
+        puff.material.opacity = EFFECT_CAPS.breathMaxOpacity * Math.sin(Math.PI * Math.min(1, t * 1.15));
+      }
     },
     dispose(scene) {
       scene?.remove(points);
+      far.dispose();
+      near.dispose();
+      texture.dispose();
+      printGeo.dispose();
+      printTex.dispose();
+      printMat.dispose();
+      breathTex.dispose();
+      for (const puff of breath) puff.material.dispose();
+    },
+  };
+}
+
+/**
+ * Slow ambient motes drifting up around the tree / shrine crystals.
+ * Preallocated typed arrays; update(elapsed) allocates nothing.
+ */
+function createAmbientMotes({ count, radius, height, color, size = 0.09 }) {
+  const positions = new Float32Array(count * 3);
+  const phase = new Float32Array(count);
+  const orbitR = new Float32Array(count);
+  const rise = new Float32Array(count);
+  for (let i = 0; i < count; i += 1) {
+    phase[i] = Math.random() * Math.PI * 2;
+    orbitR[i] = radius * (0.35 + Math.random() * 0.65);
+    rise[i] = Math.random(); // 0..1 fraction of height, wraps
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, height / 2, 0), radius + height);
+  const texture = radialTexture(0.9);
+  const material = new THREE.PointsMaterial({
+    color,
+    size,
+    map: texture,
+    transparent: true,
+    opacity: 0.3,
+    depthWrite: false,
+    sizeAttenuation: true,
+    blending: THREE.NormalBlending, // never additive glare
+  });
+  const points = new THREE.Points(geometry, material);
+  points.frustumCulled = false;
+  points.renderOrder = 4;
+  return {
+    points,
+    count,
+    update(elapsed) {
+      for (let i = 0; i < count; i += 1) {
+        const j = i * 3;
+        const angle = phase[i] + elapsed * 0.14; // slow swirl
+        positions[j] = Math.cos(angle) * orbitR[i];
+        positions[j + 2] = Math.sin(angle) * orbitR[i];
+        const frac = (rise[i] + elapsed * 0.03) % 1; // ~33 s to float up
+        positions[j + 1] = 0.3 + frac * height;
+      }
+      // Gentle breathing, hard-capped well under any glare threshold.
+      material.opacity = Math.min(EFFECT_CAPS.moteMaxOpacity, 0.27 + 0.07 * Math.sin(elapsed * 0.9));
+      geometry.attributes.position.needsUpdate = true;
+    },
+    dispose(parent) {
+      parent?.remove(points);
       geometry.dispose();
-      material.map?.dispose();
+      texture.dispose();
       material.dispose();
     },
   };
 }
 
 /**
- * Soft pulsing halo sprite. Opacity is clamped to <= 0.26 and blending is
- * normal, so it reads as a gentle glow in daylight/dusk — never a beam,
- * never bloom, never blinding (explicit user rule; guide beam was removed
- * for exactly that reason).
+ * Soft pulsing halo sprite. Base + pulse opacity is hard-capped at 0.26
+ * and blending is normal, so it reads as a gentle glow in daylight/dusk —
+ * never a beam, never bloom, never blinding (explicit user rule; the
+ * guide beam was removed for exactly that reason).
  */
 export function createHaloGlow({ color = '#f5cc79', radius = 3.2, baseOpacity = 0.17, pulse = 0.07, speed = 1.6 } = {}) {
   const clampedBase = Math.min(0.22, Math.max(0.04, baseOpacity));
-  const clampedPulse = Math.min(0.08, Math.max(0, pulse));
+  const clampedPulse = Math.min(0.08, Math.max(0, pulse), EFFECT_CAPS.glowMaxOpacity - clampedBase);
   const material = new THREE.SpriteMaterial({
     map: radialTexture(0.9),
     color,
@@ -199,7 +542,7 @@ export function createHaloGlow({ color = '#f5cc79', radius = 3.2, baseOpacity = 
     maxOpacity: clampedBase + clampedPulse,
     update(elapsed, phase = 0) {
       const wave = 0.5 + 0.5 * Math.sin(elapsed * speed + phase);
-      material.opacity = clampedBase + clampedPulse * wave;
+      material.opacity = Math.min(EFFECT_CAPS.glowMaxOpacity, clampedBase + clampedPulse * wave);
       const scale = radius * 2 * (0.94 + 0.09 * wave); // ±~5% breathing
       sprite.scale.set(scale, scale, 1);
     },
@@ -211,22 +554,28 @@ export function createHaloGlow({ color = '#f5cc79', radius = 3.2, baseOpacity = 
   };
 }
 
-/** Gold halo around the hidden tree (tree group origin is at its base). */
+/** Gold halo + rising motes around the hidden tree (origin at its base). */
 export function attachTreeGlow(tree) {
   const glow = createHaloGlow({ color: '#f5cc79', radius: 3.4, baseOpacity: 0.16, pulse: 0.07, speed: 1.5 });
   glow.sprite.position.y = 2.1;
   tree.add(glow.sprite);
+  const motes = createAmbientMotes({
+    count: EFFECT_CAPS.treeMotes, radius: 3.6, height: 4.6, color: '#f5cc79', size: 0.1,
+  });
+  tree.add(motes.points);
   return {
     ...glow,
-    update: (elapsed) => glow.update(elapsed, 0),
-    dispose: () => glow.dispose(tree),
+    motes,
+    update: (elapsed) => { glow.update(elapsed, 0); motes.update(elapsed); },
+    dispose: () => { glow.dispose(tree); motes.dispose(tree); },
   };
 }
 
-/** Teal/violet halo matching createKiskoShrine's alternating crystal colours. */
+/** Teal/violet halo + motes matching createKiskoShrine's crystal colours. */
 export function attachShrineGlow(shrineGroup, index = 0) {
+  const color = index % 2 ? '#74d5d4' : '#b38be8';
   const glow = createHaloGlow({
-    color: index % 2 ? '#74d5d4' : '#b38be8',
+    color,
     radius: 2.3,
     baseOpacity: 0.15,
     pulse: 0.07,
@@ -234,10 +583,15 @@ export function attachShrineGlow(shrineGroup, index = 0) {
   });
   glow.sprite.position.y = 1.8; // crystal height in world.js
   shrineGroup.add(glow.sprite);
+  const motes = createAmbientMotes({
+    count: EFFECT_CAPS.shrineMotes, radius: 2.2, height: 3.2, color, size: 0.085,
+  });
+  shrineGroup.add(motes.points);
   return {
     ...glow,
-    update: (elapsed) => glow.update(elapsed, index * 1.37),
-    dispose: () => glow.dispose(shrineGroup),
+    motes,
+    update: (elapsed) => { glow.update(elapsed, index * 1.37); motes.update(elapsed + index * 2.1); },
+    dispose: () => { glow.dispose(shrineGroup); motes.dispose(shrineGroup); },
   };
 }
 
@@ -291,46 +645,102 @@ export function applyDuskAmbience(scene, { sun, hemisphere, renderer } = {}) {
   return { setAmount, restore: () => setAmount(0) };
 }
 
+// ---- Window shatter: pooled bursts, zero allocation after warm-up ----
+// At most EFFECT_CAPS.shatterMaxBursts (4) bursts x 18 shards exist per
+// scene, ever. A burst slot is allocated on first use and then reused;
+// firing a 5th concurrent burst steals the oldest slot.
+const shatterPools = new WeakMap(); // scene -> slot array
+let shatterGeometry = null;
+
+function acquireShatterSlot(scene) {
+  let slots = shatterPools.get(scene);
+  if (!slots) {
+    slots = [];
+    shatterPools.set(scene, slots);
+  }
+  let slot = slots.find((s) => !s.active);
+  if (!slot && slots.length < EFFECT_CAPS.shatterMaxBursts) {
+    if (!shatterGeometry) shatterGeometry = new THREE.TetrahedronGeometry(0.22);
+    const material = new THREE.MeshStandardMaterial({
+      roughness: 0.2, transparent: true, opacity: EFFECT_CAPS.shatterMaxOpacity,
+      emissiveIntensity: EFFECT_CAPS.shatterEmissiveCap,
+    });
+    const meshes = [];
+    for (let i = 0; i < EFFECT_CAPS.shatterShardsPerBurst; i += 1) {
+      const mesh = new THREE.Mesh(shatterGeometry, material);
+      mesh.visible = false;
+      scene.add(mesh);
+      meshes.push(mesh);
+    }
+    slot = {
+      meshes,
+      material,
+      velocity: new Float32Array(EFFECT_CAPS.shatterShardsPerBurst * 3),
+      spin: new Float32Array(EFFECT_CAPS.shatterShardsPerBurst * 3),
+      life: 0,
+      active: false,
+      generation: 0,
+    };
+    slots.push(slot);
+  }
+  if (!slot) {
+    // All slots busy: steal the one closest to finishing.
+    slot = slots.reduce((oldest, s) => (s.life < oldest.life ? s : oldest), slots[0]);
+  }
+  return slot;
+}
+
 /**
- * Optional window-shatter burst (Game.js already shatters with 14 shards;
- * this adds 18 shards with a fade-out and self-disposal if the coordinator
- * prefers it). Returns an update(delta)->alive handle; no scene scan needed.
+ * Pooled window-shatter burst: 18 shards, gravity, spin, fade-out.
+ * Returns an update(delta)->alive handle; call it every frame until it
+ * returns false. (Game.js currently runs its own 14-shard version; see
+ * the wiring note at the top of this file.)
  */
 export function createWindowShatter(scene, position, color = '#bfe3ea') {
-  const shardCount = 18;
-  const geometry = new THREE.TetrahedronGeometry(0.22);
-  const material = new THREE.MeshStandardMaterial({
-    color, roughness: 0.2, transparent: true, opacity: 0.92,
-    emissive: color, emissiveIntensity: 0.35,
-  });
-  const shards = [];
-  for (let i = 0; i < shardCount; i += 1) {
-    const mesh = new THREE.Mesh(geometry, material);
-    mesh.position.copy(position);
+  const slot = acquireShatterSlot(scene);
+  slot.generation += 1;
+  const generation = slot.generation;
+  slot.active = true;
+  slot.life = 0.9;
+  slot.material.color.set(color);
+  slot.material.emissive.set(color);
+  slot.material.opacity = EFFECT_CAPS.shatterMaxOpacity;
+  for (let i = 0; i < slot.meshes.length; i += 1) {
+    const mesh = slot.meshes[i];
+    mesh.position.set(position.x, position.y, position.z);
     mesh.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
-    scene.add(mesh);
-    shards.push({
-      mesh,
-      velocity: new THREE.Vector3((Math.random() - 0.5) * 7, Math.random() * 4.5, (Math.random() - 0.5) * 7),
-      spin: new THREE.Vector3(Math.random() * 7, Math.random() * 5, Math.random() * 6),
-    });
+    const scale = 0.6 + Math.random() * 0.9; // varied shard sizes
+    mesh.scale.set(scale, scale, scale);
+    mesh.visible = true;
+    if (mesh.parent !== scene) scene.add(mesh);
+    const j = i * 3;
+    slot.velocity[j] = (Math.random() - 0.5) * 7;
+    slot.velocity[j + 1] = Math.random() * 4.5;
+    slot.velocity[j + 2] = (Math.random() - 0.5) * 7;
+    slot.spin[j] = Math.random() * 7;
+    slot.spin[j + 1] = Math.random() * 5;
+    slot.spin[j + 2] = Math.random() * 6;
   }
-  let life = 0.9;
   return {
-    shardCount,
+    shardCount: EFFECT_CAPS.shatterShardsPerBurst,
     update(delta) {
-      life -= delta;
-      material.opacity = Math.max(0, Math.min(0.92, life * 1.4));
-      for (const shard of shards) {
-        shard.mesh.position.addScaledVector(shard.velocity, delta);
-        shard.velocity.y -= 9.8 * delta;
-        shard.mesh.rotation.x += shard.spin.x * delta;
-        shard.mesh.rotation.y += shard.spin.y * delta;
+      if (!slot.active || slot.generation !== generation) return false; // stolen/finished
+      slot.life -= delta;
+      slot.material.opacity = Math.max(0, Math.min(EFFECT_CAPS.shatterMaxOpacity, slot.life * 1.4));
+      for (let i = 0; i < slot.meshes.length; i += 1) {
+        const mesh = slot.meshes[i];
+        const j = i * 3;
+        slot.velocity[j + 1] -= 9.8 * delta;
+        mesh.position.x += slot.velocity[j] * delta;
+        mesh.position.y += slot.velocity[j + 1] * delta;
+        mesh.position.z += slot.velocity[j + 2] * delta;
+        mesh.rotation.x += slot.spin[j] * delta;
+        mesh.rotation.y += slot.spin[j + 1] * delta;
+        mesh.rotation.z += slot.spin[j + 2] * delta;
       }
-      if (life <= 0) {
-        for (const shard of shards) scene.remove(shard.mesh);
-        geometry.dispose();
-        material.dispose();
+      if (slot.life <= 0) {
+        slot.active = false;
+        for (const mesh of slot.meshes) mesh.visible = false; // back to pool
         return false;
       }
       return true;

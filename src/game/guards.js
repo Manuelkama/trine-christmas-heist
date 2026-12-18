@@ -50,6 +50,56 @@ function alertIcon(text, color) {
   return sprite;
 }
 
+// Soft radial glow for the torch lens (shared texture, per-guard material
+// so setAlert can tint it). Additive but small and dim: a lens flare cue,
+// not a light source.
+let glowTexture = null;
+function torchGlow() {
+  if (!glowTexture) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 128; canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    const gradient = ctx.createRadialGradient(64, 64, 2, 64, 64, 64);
+    gradient.addColorStop(0, 'rgba(255,244,214,0.9)');
+    gradient.addColorStop(0.35, 'rgba(255,214,107,0.35)');
+    gradient.addColorStop(1, 'rgba(255,214,107,0)');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, 128, 128);
+    glowTexture = new THREE.CanvasTexture(canvas);
+    glowTexture.colorSpace = THREE.SRGBColorSpace;
+  }
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: glowTexture, transparent: true, opacity: 0.32,
+    depthWrite: false, blending: THREE.AdditiveBlending,
+  }));
+  sprite.scale.set(0.55, 0.55, 1);
+  // Torch lens position relative to the guard group (audited headlessly:
+  // x +0.36, y 1.05, z -0.65, i.e. raised right hand, ahead of the body).
+  sprite.position.set(0.36, 1.05, -0.68);
+  sprite.renderOrder = 6;
+  return sprite;
+}
+
+// "SECURITY" back print, readable when a guard patrols away from camera.
+function backPrint() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256; canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, 256, 64);
+  ctx.fillStyle = '#e8e3d8';
+  ctx.font = '800 40px -apple-system, Arial, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('SECURITY', 128, 34);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const plane = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.46, 0.115),
+    new THREE.MeshBasicMaterial({ map: texture, transparent: true }),
+  );
+  plane.position.set(0, 1.3, 0.215); // back face (+Z), between the vest bands
+  return plane;
+}
+
 // Game.js reuses createGuard for mode NPCs, passing the role as the route
 // name. Those used to be pixel-identical security guards (hi-vis, cap,
 // flashlight raised behind the back, vision cone hidden by Game.js), so
@@ -69,7 +119,11 @@ export function createGuard(scene, route, index) {
 
   const student = STUDENT_ROLES.has(route.name);
   // Deterministic per-index variety (no Math.random: spawns stay stable).
-  const pick = (list, salt = 0) => list[Math.abs(index * 7 + salt * 11) % list.length];
+  // Salted by route/role name too, so the four student roles don't all
+  // spawn the identical palette sequence and patrol guards vary in
+  // skin/hair by route.
+  const roleSalt = [...String(route.name)].reduce((sum, ch) => sum + ch.charCodeAt(0), 0);
+  const pick = (list, salt = 0) => list[Math.abs(index * 7 + (salt + roleSalt) * 11) % list.length];
   const uniform = mat(student ? pick(STUDENT_TOPS) : '#23272e', 0.78);
   const uniformDark = mat(student ? pick(STUDENT_BOTTOMS, 1) : '#171b21', 0.82);
   const accent = mat(student ? pick(STUDENT_TOPS, 2) : '#e8c766', 0.5);
@@ -113,9 +167,21 @@ export function createGuard(scene, route, index) {
     const antenna = add(body, new THREE.CylinderGeometry(0.008, 0.008, 0.24, 6),
       mat('#101216', 0.6), 0.28, 1.47, -0.2);
     antenna.rotation.z = -0.12;
+    body.add(backPrint());
+    // Earpiece in the left ear with a wire down to the collar.
+    add(body, new THREE.SphereGeometry(0.035, 8, 8), mat('#101216', 0.6), -0.24, 1.83, 0);
+  }
+  if (student && index % 4 === 3) {
+    // Headphones resting around the neck.
+    const band = add(body, new THREE.TorusGeometry(0.19, 0.028, 8, 20), mat('#23272e', 0.6), 0, 1.56, 0);
+    band.rotation.x = Math.PI / 2 - 0.25;
+    for (const side of [-1, 1]) {
+      add(body, rounded(0.07, 0.11, 0.1, 0.02), mat('#23272e', 0.6), side * 0.17, 1.5, -0.08);
+    }
   }
   const belt = add(body, rounded(0.58, 0.14, 0.38, 0.05), uniformDark, 0, 0.8, 0);
   belt.name = 'Belt';
+  if (!student) add(body, rounded(0.11, 0.08, 0.03, 0.01), accent, 0, 0.8, -0.2); // buckle
   if (!student) {
     for (const side of [-1, 1]) {
       add(body, rounded(0.14, 0.18, 0.09, 0.03), mat('#101216', 0.7), side * 0.21, 0.7, -0.15);
@@ -135,6 +201,13 @@ export function createGuard(scene, route, index) {
     brow.rotation.z = side * -0.15;
   }
   add(headGroup, new THREE.SphereGeometry(0.032, 10, 8), skin, 0, -0.03, -0.225);
+  if (student && index % 4 === 2) {
+    // Glasses.
+    for (const side of [-1, 1]) {
+      add(headGroup, rounded(0.11, 0.09, 0.015, 0.01), mat('#141414', 0.35), side * 0.085, 0.03, -0.215);
+    }
+    add(headGroup, rounded(0.06, 0.02, 0.015, 0.005), mat('#141414', 0.35), 0, 0.045, -0.215);
+  }
   if (!student) {
     // Security cap with brim, badge and button.
     const cap = add(headGroup,
@@ -226,7 +299,7 @@ export function createGuard(scene, route, index) {
     pivot.add(knee);
     add(knee, new THREE.CapsuleGeometry(0.095, 0.24, 5, 10), uniformDark, 0, -0.17, 0);
     const boot = add(knee, rounded(0.19, 0.12, 0.36, 0.05),
-      mat(student ? '#e8e6dd' : '#101216', 0.65), 0, -0.36, -0.05);
+      mat(student ? pick(['#e8e6dd', '#b3232a', '#31556e', '#2c2c30'], 6) : '#101216', 0.65), 0, -0.36, -0.05);
     if (student) add(knee, rounded(0.2, 0.04, 0.37, 0.015), accent, 0, -0.4, -0.05);
     body.add(pivot);
     legPivots.push(pivot);
@@ -242,6 +315,7 @@ export function createGuard(scene, route, index) {
   // than the visible flashlight beam, as it should be.
   const coneMats = [];
   let poolMat = null;
+  let glow = null;
   if (!student) {
     const makeCone = (radius, length, opacity) => {
       const geo = new THREE.ConeGeometry(radius, length, 28, 1, true);
@@ -253,9 +327,27 @@ export function createGuard(scene, route, index) {
       });
       coneMats.push({ material, opacity });
       const cone = new THREE.Mesh(geo, material);
-      cone.position.y = 1.28;
+      // Apex at the torch lens (audited rel. guard: x +0.36, y 1.05,
+      // z -0.65), not the chest centre where it used to start, visibly
+      // detached from the raised torch. Axis stays parallel to heading.
+      cone.position.set(0.34, 1.06, -0.58);
       cone.rotation.x = -0.035; // beam centre meets the ground ~25 m out
       cone.renderOrder = 5;
+      // Rim ring at the wide end so the beam edge reads against snow/grass.
+      const rimPoints = [];
+      for (let i = 0; i <= 40; i += 1) {
+        const a = (i / 40) * Math.PI * 2;
+        rimPoints.push(new THREE.Vector3(Math.cos(a) * radius, Math.sin(a) * radius, -length));
+      }
+      const rimMaterial = new THREE.LineBasicMaterial({
+        color: '#ffd66b', transparent: true, opacity: opacity * 2.2, depthWrite: false,
+      });
+      coneMats.push({ material: rimMaterial, opacity: opacity * 2.2 });
+      const rim = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(rimPoints), rimMaterial,
+      );
+      rim.renderOrder = 5;
+      cone.add(rim);
       group.add(cone);
       return cone;
     };
@@ -268,9 +360,11 @@ export function createGuard(scene, route, index) {
     poolGeo.rotateX(-Math.PI / 2);
     const pool = new THREE.Mesh(poolGeo, poolMat);
     pool.scale.set(5.5, 1, 11);
-    pool.position.set(0, 0.05, -12);
+    pool.position.set(0.34, 0.05, -12);
     pool.renderOrder = 4;
     group.add(pool);
+    glow = torchGlow();
+    group.add(glow);
   }
 
   const question = alertIcon('?', '#ffd66b');
@@ -282,6 +376,7 @@ export function createGuard(scene, route, index) {
   let clock = index * 2.3;
   let blend = 0; // 0 idle .. 1 locomotion, smoothed so stops don't snap
   let speedSmooth = 0;
+  let alertMul = 1; // cone opacity multiplier from setAlert, applied in animate
   return {
     group,
     route,
@@ -297,14 +392,13 @@ export function createGuard(scene, route, index) {
       question.visible = level === 'suspicious';
       bang.visible = level === 'chase';
       const color = level === 'chase' ? '#ff5a4e' : level === 'suspicious' ? '#ff9f43' : '#ffd66b';
-      for (const { material, opacity } of coneMats) {
-        material.color.set(color);
-        material.opacity = level === 'chase' ? opacity * 1.7 : opacity;
-      }
+      alertMul = level === 'chase' ? 1.7 : level === 'suspicious' ? 1.25 : 1;
+      for (const { material } of coneMats) material.color.set(color);
       if (poolMat) {
         poolMat.color.set(color);
         poolMat.opacity = level === 'chase' ? 0.12 : 0.07;
       }
+      if (glow) glow.material.color.set(color);
     },
     animate(delta, speed) {
       clock += delta;
@@ -335,15 +429,37 @@ export function createGuard(scene, route, index) {
         armPivots[1].rotation.x = 0.82 + Math.sin(phase * 2) * 0.03 * blend;
         elbowPivots[1].rotation.x = 0.25;
       }
-      body.position.y = Math.abs(Math.sin(phase)) * 0.04 * blend
+      // +0.012 base lift: boots dipped 2 cm under the floor at patrol
+      // speed (audited cycle minY -0.020); now they skim it.
+      body.position.y = 0.012 + Math.abs(Math.sin(phase)) * 0.04 * blend
         + Math.sin(clock * 1.8) * 0.008 * (1 - blend);
+      body.position.x = Math.sin(clock * 0.5 + index) * 0.012 * (1 - blend);
       body.rotation.y = Math.sin(phase) * 0.07 * blend;
-      body.rotation.z = Math.sin(phase) * 0.025 * blend;
+      body.rotation.z = Math.sin(phase) * 0.025 * blend
+        + Math.sin(clock * 0.5 + index) * 0.015 * (1 - blend);
+      // Forward lean as speed builds toward chase (negative rotation.x
+      // tips the top toward -Z, the facing direction). The cone is a
+      // group child, not a body child, so the beam stays level.
+      const lean = Math.min(1, Math.max(0, (speedSmooth - 2.4) / 3.6)) * 0.11 * blend;
+      body.rotation.x = -lean;
+      const breath = 1 + Math.sin(clock * 1.8) * 0.015 * (1 - blend);
+      torso.scale.set(breath, 1, breath);
       // Idle head scan (guards watch wider than students) + breathing.
+      // At chase speed the scan stops and the head locks forward.
+      const scan = (1 - blend) + blend * Math.max(0, 1 - speedSmooth / 4);
       headGroup.rotation.y = Math.sin(clock * (student ? 0.4 : 0.55) + index)
-        * (student ? 0.14 : 0.3) * (1 - blend)
+        * (student ? 0.14 : 0.3) * scan
         + Math.sin(phase) * 0.04 * blend;
-      headGroup.rotation.x = 0.04 * blend + Math.sin(clock * 1.8) * 0.02 * (1 - blend);
+      headGroup.rotation.x = 0.04 * blend + lean * 0.55
+        + Math.sin(clock * 1.8) * 0.02 * (1 - blend);
+      // Subtle torch flicker; alert multiplier comes from setAlert.
+      if (coneMats.length) {
+        const flicker = 0.95 + 0.05 * Math.sin(clock * 11 + index * 2.7);
+        for (const { material, opacity } of coneMats) {
+          material.opacity = opacity * alertMul * flicker;
+        }
+        if (glow) glow.material.opacity = 0.32 * flicker * (alertMul > 1 ? 1.25 : 1);
+      }
     },
   };
 }

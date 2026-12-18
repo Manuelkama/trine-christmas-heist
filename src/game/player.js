@@ -357,6 +357,11 @@ function accessoryMesh(kind) {
       base.scale.set(1, 0.55, 1);
       base.position.set(side * 0.082, 0.155, 0);
       group.add(base);
+      // Pointed ear poking out sideways through the hair.
+      const ear = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.11, 10), mat('#9d4357'));
+      ear.position.set(side * 0.135, 0.03, 0);
+      ear.rotation.z = side * -1.85;
+      group.add(ear);
     }
   } else if (kind === 'cap') {
     const cap = new THREE.Mesh(new THREE.SphereGeometry(0.135, 24, 16), mat('#c1121f'));
@@ -375,6 +380,19 @@ function accessoryMesh(kind) {
     const button = new THREE.Mesh(new THREE.SphereGeometry(0.022, 12, 8), mat('#5f0f18'));
     button.position.y = 0.232;
     group.add(button);
+    // Sunglasses under the brim (frat-guy pack character wears them too).
+    const shades = mat('#14181f', { roughness: 0.3 });
+    for (const side of [-1, 1]) {
+      const lens = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.042, 0.015), shades);
+      lens.position.set(side * 0.052, 0.035, 0.118);
+      group.add(lens);
+      const temple = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.012, 0.13), shades);
+      temple.position.set(side * 0.098, 0.05, 0.05);
+      group.add(temple);
+    }
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.012, 0.015), shades);
+    bridge.position.set(0, 0.045, 0.118);
+    group.add(bridge);
   } else if (kind === 'headband') {
     const band = new THREE.Mesh(new THREE.TorusGeometry(0.118, 0.03, 10, 28), mat('#16294d'));
     band.position.y = 0.14;
@@ -400,6 +418,14 @@ function accessoryMesh(kind) {
       accent.position.set(side * 0.163, 0.05, 0);
       group.add(accent);
     }
+    // Mic boom from the right cup toward the mouth.
+    const boom = new THREE.Mesh(new THREE.CylinderGeometry(0.007, 0.007, 0.17, 8), mat('#23272e'));
+    boom.position.set(0.1, -0.045, 0.075);
+    boom.rotation.set(1.15, 0, 0.55);
+    group.add(boom);
+    const mic = new THREE.Mesh(new THREE.SphereGeometry(0.018, 10, 8), mat('#3f7a72'));
+    mic.position.set(0.055, -0.075, 0.125);
+    group.add(mic);
   } else if (kind === 'hoops') {
     const gold = mat('#e8c766', { metalness: 0.75, roughness: 0.35 });
     for (const side of [-1, 1]) {
@@ -408,6 +434,15 @@ function accessoryMesh(kind) {
       hoop.rotation.y = Math.PI / 2;
       group.add(hoop);
     }
+    // Gold chain + pendant (the-star pack character's signature).
+    const chain = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.008, 8, 28), gold);
+    chain.position.set(0, -0.145, 0.01);
+    chain.rotation.x = Math.PI / 2 - 0.35;
+    group.add(chain);
+    const pendant = new THREE.Mesh(new THREE.SphereGeometry(0.026, 14, 10), gold);
+    pendant.scale.set(1, 1, 0.35);
+    pendant.position.set(0, -0.225, 0.075);
+    group.add(pendant);
   } else if (kind === 'beanie') {
     const beanie = new THREE.Mesh(new THREE.SphereGeometry(0.14, 24, 16), mat('#c1121f'));
     beanie.scale.set(1, 0.68, 1);
@@ -421,6 +456,11 @@ function accessoryMesh(kind) {
     const pom = new THREE.Mesh(new THREE.SphereGeometry(0.045, 16, 12), mat('#f2ead8'));
     pom.position.y = 0.27;
     group.add(pom);
+    // Dark face mask over nose/mouth/chin (heister balaclava, human form).
+    const mask = new THREE.Mesh(new THREE.SphereGeometry(0.108, 20, 14), mat('#171b21'));
+    mask.scale.set(0.92, 0.82, 0.95);
+    mask.position.set(0, -0.06, 0.028);
+    group.add(mask);
   }
   group.traverse((object) => { if (object.isMesh) object.castShadow = true; });
   return group;
@@ -448,7 +488,7 @@ export function createPlayer(scene, characterId = 'storm') {
   const human = {
     mixer: null, actions: {}, current: null, currentName: null,
     loaded: false, idleBlend: 0, spine: null, headBone: null,
-    model: null, baseY: 0, lift: 0,
+    model: null, baseY: 0, lift: 0, lean: 0, scanBlend: 0,
   };
   const spec = HUMAN_MODELS[characterId];
   if (spec) {
@@ -495,13 +535,21 @@ export function createPlayer(scene, characterId = 'storm') {
               // cloth/skin stay matte. One flat 0.9 read as clay.
               const partName = (material.name || '').toLowerCase();
               const roughness = partName.includes('hair') ? 0.6
-                : partName.includes('shoe') ? 0.5 : 0.85;
+                : partName.includes('shoe') ? 0.5
+                : partName.includes('eye') ? 0.35 : 0.85;
+              // Fallback colour by part, so even a total texture failure
+              // keeps hair/shoes/eyes distinct from the outfit instead of
+              // one flat silhouette colour.
+              const fallback = partName.includes('hair') ? '#2c2118'
+                : partName.includes('shoe') ? '#23272e'
+                : partName.includes('eye') ? '#3a2a20'
+                : FALLBACK_COLORS[characterId];
               return saturate(new THREE.MeshStandardMaterial({
                 map,
-                color: map ? '#ffffff' : FALLBACK_COLORS[characterId],
+                color: map ? '#ffffff' : fallback,
                 roughness,
                 metalness: 0,
-                envMapIntensity: 0.22,
+                envMapIntensity: partName.includes('hair') ? 0.35 : 0.22,
                 side: material.side,
               }));
             };
@@ -554,11 +602,12 @@ export function createPlayer(scene, characterId = 'storm') {
 
   let lastTime = 0;
   // Pack-character (Storm/Skeleton, and the stand-in while a human loads)
-  // grounding: the pack rig idles with its feet 4.4 cm above the origin
-  // and its crouch pose sinks them 15.7 cm below it (audited), and its
-  // crouch state is a held pose, so crouch-walking used to glide. We
-  // compensate here: a constant -0.044 offset, a lift for the held
-  // crouch, and walk-cycle + squash for crouch-walking, all smoothed.
+  // grounding: the pack rig idles with its soles ~4.2 cm above the origin
+  // (audited cycle minY 0.042 idle / 0.041 walk / 0.048 run), and the
+  // squat crouch pose now lands its soles at the same height, so one
+  // constant -0.044 offset grounds every state. Crouch-walking still
+  // uses walk-cycle + squash (the held pose would glide), with the
+  // offset raised to compensate the squash scaling the sole height.
   let packY = -0.044;
   let packScaleY = 1;
   return {
@@ -587,7 +636,17 @@ export function createPlayer(scene, characterId = 'storm') {
             : wantedName === 'run' ? CLIP_TIME_SCALE.run : 1;
           if (wanted !== human.current) {
             const fade = CLIP_FADE_SECONDS[wantedName] ?? 0.2;
-            wanted.reset().fadeIn(fade).play();
+            wanted.reset();
+            // Phase-sync walk<->run so the stride continues instead of
+            // restarting at frame 0 mid-step (foot pop through the fade).
+            const locomotion = ['walk', 'run'];
+            if (human.current && locomotion.includes(wantedName)
+              && locomotion.includes(human.currentName)) {
+              const from = human.current.getClip().duration;
+              const to = wanted.getClip().duration;
+              wanted.time = ((human.current.time % from) / from) * to;
+            }
+            wanted.fadeIn(fade).play();
             human.current?.fadeOut(fade);
             human.current = wanted;
             human.currentName = wantedName;
@@ -615,10 +674,34 @@ export function createPlayer(scene, characterId = 'storm') {
             human.headBone.rotation.x += Math.sin(time * 1.7 + 0.6) * 0.012 * human.idleBlend;
           }
         }
+        // Forward lean by state, layered on the clip: sprint drives the
+        // chest forward, crouch-walking hunches over the slowed walk
+        // cycle (the held sneak pose already crouches, so no lean there).
+        // Spine bone-local +X pitches forward (verified headlessly: head
+        // moved +Z, the model's facing direction, in rest pose).
+        const leanTarget = human.currentName === 'run' ? 0.15
+          : human.currentName === 'walk' ? (crouching ? 0.32 : 0.045) : 0;
+        human.lean += (leanTarget - human.lean) * Math.min(1, delta * 5);
+        if (human.spine && Math.abs(human.lean) > 0.001) {
+          human.spine.rotation.x += human.lean;
+        }
+        if (human.headBone) {
+          // Counter-pitch so the gaze stays forward through the lean.
+          human.headBone.rotation.x -= human.lean * 0.45;
+          // Slow look-around while walking upright (stealth scanning);
+          // locked forward at sprint and in crouch.
+          const scanTarget = human.currentName === 'walk' && !crouching ? 1 : 0;
+          human.scanBlend += (scanTarget - human.scanBlend) * Math.min(1, delta * 3);
+          if (human.scanBlend > 0.01) {
+            human.headBone.rotation.y += Math.sin(time * 0.65) * 0.07 * human.scanBlend;
+          }
+        }
         return;
       }
       const crouchWalking = crouching && moving && !sliding;
-      const targetY = crouching && !crouchWalking ? 0.157 : -0.044;
+      // Squash scales sole height 0.041 -> 0.033, so crouch-walk sits
+      // 1.2 cm higher than the constant offset to keep soles on the floor.
+      const targetY = crouchWalking ? -0.032 : -0.044;
       const targetScaleY = crouchWalking ? 0.8 : 1;
       const blend = 1 - Math.exp(-delta * 12);
       packY += (targetY - packY) * blend;

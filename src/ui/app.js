@@ -56,6 +56,7 @@ export function mountApp(root) {
         </div>
 
         <div class="crosshair hidden" id="crosshair" aria-hidden="true">+</div>
+        <div class="scooter-pill hidden" id="scooter-pill"><span>SCOOTER</span><div class="scooter-track"><i id="scooter-fill"></i></div><b id="scooter-battery">60s</b></div>
         <div class="detection-pill" id="detection-pill"><span id="detection-eye">◉</span><div class="detection-track"><i id="detection-fill"></i></div><b id="detection-label">Hidden</b></div>
         <div class="toast" id="toast" role="status" aria-live="polite"></div>
         <button class="quit-button" id="quit-game">EXIT TRAINING</button>
@@ -201,7 +202,7 @@ export function mountApp(root) {
   const hud = {};
   for (const id of ['timer','objective-title','objective-detail','radar-status','map-radar',
     'kisko-count','kisko-name','kisko-copy','shield-status','stamina-value','stamina-fill',
-    'crosshair','detection-pill','detection-fill','detection-label','result-overlay']) {
+    'crosshair','detection-pill','detection-fill','detection-label','result-overlay','scooter-pill','scooter-fill','scooter-battery']) {
     hud[id] = root.querySelector(`#${id}`);
   }
   document.addEventListener('trine-mode-info', (event) => handlers.modeInfo?.(event.detail));
@@ -240,6 +241,14 @@ export function mountApp(root) {
       hud['stamina-value'].textContent = `${state.stamina}%`;
       hud['stamina-fill'].style.width = `${state.stamina}%`;
       hud.crosshair.classList.toggle('hidden', !state.crosshair);
+      // Scooter battery pill: only while riding.
+      const riding = state.scooterBattery !== null && state.scooterBattery !== undefined;
+      hud['scooter-pill'].classList.toggle('hidden', !riding);
+      if (riding) {
+        hud['scooter-battery'].textContent = `${state.scooterBattery}s`;
+        hud['scooter-fill'].style.width = `${(state.scooterBattery / 60) * 100}%`;
+        hud['scooter-pill'].dataset.low = String(state.scooterBattery <= 10);
+      }
       const pill = hud['detection-pill'];
       if (pill) {
         pill.dataset.state = state.alertState || 'hidden';

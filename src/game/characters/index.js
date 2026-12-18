@@ -24,7 +24,10 @@ export const CHARACTER_INFO = [
 ];
 
 function material(color, roughness = 0.82, metalness = 0) {
-  return new THREE.MeshStandardMaterial({ color, roughness, metalness });
+  // envMapIntensity damped from the default 1: under the room IBL the pale
+  // parts (Storm fur, Skeleton bone, white sneakers) blew out to flat white
+  // and the saturated outfit colours washed toward grey.
+  return new THREE.MeshStandardMaterial({ color, roughness, metalness, envMapIntensity: 0.35 });
 }
 function makeMaterials(palette) {
   const out = {};
@@ -229,7 +232,16 @@ function buildStorm() {
     arm.hand.scale.set(1.5, 1.3, 1.5);
     tube(arm.pivot, [[-0.055, -0.23, -0.045], [0, -0.25, -0.05], [0.055, -0.23, -0.045]], 0.008, mats.stripe, 'PawStripe', 8);
   }
-  return { ...b, mats, height: HEIGHT };
+  // Striped tail curving up behind (Storm had none; from behind the mascot
+  // read as a person in a navy kit). Grouped at the hip so the animation
+  // can wag it; points are relative to the group origin.
+  const tail = new THREE.Group(); tail.name = 'TigerTail'; tail.position.set(0, 0.98, 0.16); b.rig.add(tail);
+  tube(tail, [[0, 0, 0], [0.04, -0.14, 0.24], [0.13, -0.08, 0.44], [0.16, 0.14, 0.52]], 0.042, mats.fur, 'TailTube', 16);
+  for (const [x, y, z] of [[0.03, -0.11, 0.19], [0.09, -0.10, 0.36], [0.15, 0.04, 0.50]]) {
+    sphere(tail, 0.046, mats.stripe, 'TailStripe', [x, y, z], [1, 0.55, 1]);
+  }
+  sphere(tail, 0.05, mats.stripe, 'TailTip', [0.16, 0.17, 0.52]);
+  return { ...b, mats, height: HEIGHT, props: { tail } };
 }
 
 function buildBaller() {
@@ -247,7 +259,7 @@ function buildBaller() {
   }
   // Headband and sweatband detail.
   box(b.head, [0.275, 0.045, 0.255], mats.trim, 'Headband', [0, 0.105, -0.005]);
-  const ball = new THREE.Group(); ball.name = 'BasketballProp'; ball.position.set(0.48, 0.72, -0.18); b.rig.add(ball);
+  const ball = new THREE.Group(); ball.name = 'BasketballProp'; ball.position.set(0.30, 0.70, -0.10); b.rig.add(ball);
   sphere(ball, 0.14, mats.trim, 'Basketball', [0, 0, 0], [1, 1, 1], 20);
   const seam = material(0x2b211b, 0.95);
   tube(ball, [[-0.14, 0, 0], [-0.08, 0.08, -0.08], [0, 0.10, -0.1], [0.08, 0.08, -0.08], [0.14, 0, 0]], 0.006, seam, 'BallSeamA', 14);
@@ -275,7 +287,7 @@ function buildFratGuy() {
   }
   box(b.head, [0.025, 0.018, 0.018], mats.dark, 'SunglassesBridge', [0, 0.035, -0.15]);
   // Red party cup, treated as a harmless prop.
-  const cup = new THREE.Group(); cup.name = 'PartyCup'; cup.position.set(0.47, 0.80, -0.12); b.rig.add(cup);
+  const cup = new THREE.Group(); cup.name = 'PartyCup'; cup.position.set(0.28, 0.74, -0.08); b.rig.add(cup);
   cylinder(cup, 0.052, 0.037, 0.15, material(0xb92738, 0.55), 'RedCup', [0, 0, 0]);
   cylinder(cup, 0.054, 0.054, 0.012, material(0xf3e9e2), 'CupRim', [0, 0.08, 0]);
   return { ...b, mats, height: HEIGHT, props: { cup } };
@@ -357,6 +369,11 @@ function buildSkeleton() {
   clearGeneratedMeshes(b.head);
   sphere(b.head, 0.145, mats.bone, 'Skull', [0, 0, 0], [0.98, 1.10, 0.88], 20);
   for (const x of [-0.052, 0.052]) sphere(b.head, 0.035, mats.dark, 'EyeSocket', [x, 0.025, -0.123], [1, 1.05, 0.55]);
+  // Faint glowing pupils so the skull face reads at night distance.
+  const pupilMat = new THREE.MeshStandardMaterial({
+    color: 0x1d4d47, emissive: 0x2dd4bf, emissiveIntensity: 0.9, roughness: 0.4, envMapIntensity: 0.2,
+  });
+  for (const x of [-0.052, 0.052]) sphere(b.head, 0.011, pupilMat, 'GlowingPupil', [x, 0.025, -0.148]);
   sphere(b.head, 0.02, mats.dark, 'NoseCavity', [0, -0.035, -0.137], [0.75, 1.1, 0.5]);
   box(b.head, [0.14, 0.06, 0.025], mats.bone, 'Jaw', [0, -0.095, -0.10]);
   for (let i = -2; i <= 2; i++) box(b.head, [0.018, 0.045, 0.018], mats.dark, 'TeethGap', [i * 0.026, -0.095, -0.117]);
@@ -392,13 +409,39 @@ const BUILDERS = {
   skeleton: buildSkeleton,
 };
 
-function attachAnimation(character) {
-  const { rig, torso, head, legs, arms } = character;
+function attachAnimation(character, id) {
+  const { root, rig, hips, torso, head, neck, legs, arms } = character;
   let state = 'idle';
   let phase = 0;
+  let clock = 0;
+  // Pose blend weights, smoothed every frame. The old code set joint
+  // rotations straight from the state, so idle->walk jumped the leg pivot
+  // 0.31 rad and walk->crouch 0.64 rad in a single frame (audited).
+  let moveBlend = 0;
+  let runBlend = 0;
+  let crouchBlend = 0;
+  let jumpBlend = 0;
   const baseTorsoY = torso.position.y;
   const baseHeadY = head.position.y;
   const baseRigY = rig.position.y;
+  const feet = {
+    left: legs.left.joint.children.find((o) => o.name === 'LeftFoot'),
+    right: legs.right.joint.children.find((o) => o.name === 'RightFoot'),
+  };
+  const wings = torso.children.filter((o) => o.name === 'DemonWing');
+  // Hand-held props (basketball, party cup) used to sit at a fixed rig
+  // position while the arm swung through them: prop-to-hand distance
+  // wandered 0.25-0.50 m over a walk cycle (audited). Track the hand,
+  // keeping the prop upright and at its authored offset from the hand.
+  const heldProps = [];
+  for (const key of ['ball', 'cup']) {
+    const prop = character.props?.[key];
+    if (!prop) continue;
+    root.updateMatrixWorld(true);
+    const handLocal = rig.worldToLocal(arms.right.hand.getWorldPosition(new THREE.Vector3()));
+    heldProps.push({ prop, offset: prop.position.clone().sub(handLocal) });
+  }
+  const tail = character.props?.tail ?? null;
   const setState = (next) => {
     if (!STATES.has(next)) throw new Error(`Unknown character state "${next}". Valid states: ${[...STATES].join(', ')}`);
     state = next;
@@ -411,44 +454,95 @@ function attachAnimation(character) {
     else if (movement.sprinting) setState('run');
     else if (movement.moving) setState('walk');
     else setState('idle');
+    clock += dt;
 
-    const moving = state === 'walk' || state === 'run';
-    phase += dt * (state === 'run' ? 13 : state === 'walk' ? 8 : 2.2);
+    const ease = (current, target, rate) => current + (target - current) * (1 - Math.exp(-dt * rate));
+    moveBlend = ease(moveBlend, state === 'walk' || state === 'run' ? 1 : 0, 10);
+    runBlend = ease(runBlend, state === 'run' ? 1 : 0, 7);
+    crouchBlend = ease(crouchBlend, state === 'crouch' ? 1 : 0, 6.5);
+    jumpBlend = ease(jumpBlend, state === 'jump' ? 1 : 0, 12);
+    const move = moveBlend * (1 - crouchBlend) * (1 - jumpBlend);
+    const idle = Math.max(0, 1 - moveBlend - crouchBlend - jumpBlend);
+    phase += dt * (8 + 5 * runBlend) * Math.min(1, moveBlend + 0.001);
     const swing = Math.sin(phase);
-    const amplitude = state === 'run' ? 0.68 : 0.43;
-    legs.left.pivot.rotation.x = moving ? swing * amplitude : 0;
-    legs.right.pivot.rotation.x = moving ? -swing * amplitude : 0;
-    legs.left.joint.rotation.x = moving ? Math.max(0, -swing) * (state === 'run' ? 0.9 : 0.45) : 0;
-    legs.right.joint.rotation.x = moving ? Math.max(0, swing) * (state === 'run' ? 0.9 : 0.45) : 0;
-    arms.left.pivot.rotation.x = moving ? -swing * amplitude * 0.65 : 0.035;
-    arms.right.pivot.rotation.x = moving ? swing * amplitude * 0.65 : 0.035;
-    arms.left.joint.rotation.x = moving ? -0.12 : 0;
-    arms.right.joint.rotation.x = moving ? -0.12 : 0;
-    torso.position.y = baseTorsoY;
-    torso.rotation.set(0, 0, 0);
-    head.position.y = baseHeadY;
-    head.rotation.set(0, 0, 0);
-    rig.position.y = baseRigY;
-    rig.rotation.set(0, 0, 0);
+    const amp = (0.43 + 0.25 * runBlend) * move;
 
-    if (state === 'idle') {
-      torso.position.y += Math.sin(phase) * 0.007;
-      head.rotation.y = Math.sin(phase * 0.4) * 0.022;
-    } else if (moving) {
-      torso.position.y += Math.abs(swing) * (state === 'run' ? 0.032 : 0.016);
-      torso.rotation.z = swing * (state === 'run' ? 0.035 : 0.018);
-    } else if (state === 'jump') {
-      legs.left.pivot.rotation.x = -0.22; legs.right.pivot.rotation.x = -0.22;
-      legs.left.joint.rotation.x = 0.35; legs.right.joint.rotation.x = 0.35;
-      arms.left.pivot.rotation.x = -0.78; arms.right.pivot.rotation.x = -0.78;
-      torso.rotation.x = -0.06;
-    } else if (state === 'crouch') {
-      rig.position.y = baseRigY - 0.28;
-      torso.position.y -= 0.08;
-      torso.rotation.x = -0.16;
-      legs.left.pivot.rotation.x = -0.62; legs.right.pivot.rotation.x = -0.62;
-      legs.left.joint.rotation.x = 1.0; legs.right.joint.rotation.x = 1.0;
-      arms.left.pivot.rotation.x = -0.28; arms.right.pivot.rotation.x = -0.28;
+    // Legs. Positive pivot rotation.x swings the limb forward (-Z).
+    // Knee flexion is negative (shin folds back, heel up) and peaks as the
+    // leg swings through; the old positive sign kicked the shin forward
+    // through the stance leg. Crouch is a real squat (thigh forward, shin
+    // folded back, hips dropped) whose soles land at the idle height, so
+    // grounding needs no crouch lift (audited minY in the audit script).
+    const kneeAmp = (0.55 + 0.45 * runBlend) * move;
+    legs.left.pivot.rotation.x = swing * amp + 1.12 * crouchBlend - 0.25 * jumpBlend;
+    legs.right.pivot.rotation.x = -swing * amp + 1.12 * crouchBlend - 0.25 * jumpBlend;
+    legs.left.joint.rotation.x = -kneeAmp * (0.5 + 0.5 * Math.cos(phase)) - 1.58 * crouchBlend - 0.55 * jumpBlend;
+    legs.right.joint.rotation.x = -kneeAmp * (0.5 - 0.5 * Math.cos(phase)) - 1.58 * crouchBlend - 0.55 * jumpBlend;
+    // Feet counter-pitch toward flat instead of staying welded to the shin.
+    for (const side of ['left', 'right']) {
+      if (feet[side]) feet[side].rotation.x = -(legs[side].pivot.rotation.x + legs[side].joint.rotation.x) * 0.8;
+    }
+
+    // Arms counter-swing, elbows bent (positive = forearm forward; the old
+    // -0.12 hyperextended). Run pumps with a deep elbow; crouch reaches
+    // forward low; jump throws both arms overhead.
+    const armAmp = amp * (0.65 + 0.25 * runBlend);
+    const elbowBase = 0.14 * idle + (0.3 + 0.6 * runBlend) * move + 0.35 * crouchBlend;
+    arms.left.pivot.rotation.x = -swing * armAmp + 0.035 * idle + 0.45 * crouchBlend + 2.35 * jumpBlend;
+    arms.right.pivot.rotation.x = swing * armAmp + 0.035 * idle + 0.45 * crouchBlend + 2.35 * jumpBlend;
+    arms.left.joint.rotation.x = elbowBase + Math.max(0, -swing) * 0.18 * move;
+    arms.right.joint.rotation.x = elbowBase + Math.max(0, swing) * 0.18 * move;
+    // Arms tuck toward the body at speed (build pose splays them 0.2 rad).
+    const splay = 0.2 - 0.05 * move - 0.07 * runBlend * move;
+    arms.left.pivot.rotation.z = splay + Math.sin(clock * 1.7) * 0.012 * idle;
+    arms.right.pivot.rotation.z = -splay - Math.sin(clock * 1.7) * 0.012 * idle;
+
+    // Whole-body bob: hips dip at double support (swing extremes, where
+    // both legs are angled and the feet would otherwise float ~7 cm) and
+    // rise as the stance leg passes vertical. Torso twists against hips.
+    rig.position.y = baseRigY - 0.26 * crouchBlend
+      - move * (0.04 + 0.025 * runBlend) * swing * swing
+      + move * 0.012 * (1 - swing * swing);
+    rig.rotation.set(0, 0, Math.sin(clock * 0.45 + 0.4) * 0.01 * idle);
+    hips.position.x = Math.sin(clock * 0.45) * 0.012 * idle;
+    hips.position.z = 0.05 * crouchBlend;
+    hips.rotation.y = -swing * 0.06 * move;
+    torso.position.y = baseTorsoY - 0.03 * crouchBlend + Math.sin(clock * 1.7) * 0.007 * idle;
+    // Forward lean grows with speed (negative rotation.x tips the top
+    // toward -Z, the facing direction); crouch leans furthest.
+    torso.rotation.x = -(0.04 + 0.13 * runBlend) * move - 0.35 * crouchBlend - 0.08 * jumpBlend;
+    torso.rotation.y = swing * 0.09 * move;
+    torso.rotation.z = swing * (0.018 + 0.017 * runBlend) * move;
+    const breath = 1 + Math.sin(clock * 1.7) * 0.018 * idle;
+    torso.scale.set(breath, 1, breath);
+
+    // Head: idle look-around with held glances (shaped sine dwells at the
+    // extremes), stabilised against torso twist while moving, counter-
+    // pitched in crouch so the face stays toward the direction of travel.
+    const glance = Math.sin(clock * 0.45);
+    head.position.y = baseHeadY + Math.sin(clock * 1.7 + 0.5) * 0.004 * idle;
+    head.position.z = -0.1 * crouchBlend;
+    neck.position.z = -0.05 * crouchBlend;
+    head.rotation.y = Math.sign(glance) * Math.abs(glance) ** 2.2 * 0.17 * idle - swing * 0.05 * move;
+    head.rotation.x = Math.sin(clock * 1.7 + 0.6) * 0.015 * idle + 0.22 * crouchBlend + 0.1 * jumpBlend;
+    head.rotation.z = id === 'skeleton' ? Math.sin(clock * 0.6) * 0.07 * idle : 0;
+
+    // Demon wings flap (harder at speed); Storm's tail wags.
+    for (const wing of wings) {
+      const side = Math.sign(wing.position.x) || 1;
+      const flap = 0.12 + Math.sin(clock * 2.2) * 0.08 * idle
+        + Math.sin(phase * 1.0) * (0.18 + 0.3 * runBlend) * move + 0.25 * jumpBlend;
+      wing.rotation.y = -side * flap;
+    }
+    if (tail) {
+      tail.rotation.y = Math.sin(clock * (2 + 3 * move)) * (0.14 + 0.12 * move);
+      tail.rotation.x = -0.1 * runBlend * move + Math.sin(clock * 3.1) * 0.04 * idle;
+    }
+
+    if (heldProps.length) {
+      root.updateMatrixWorld(true);
+      const handLocal = rig.worldToLocal(arms.right.hand.getWorldPosition(new THREE.Vector3()));
+      for (const { prop, offset } of heldProps) prop.position.copy(handLocal).add(offset);
     }
   };
   return { setState, update, getState: () => state };
@@ -462,7 +556,7 @@ export function createCharacter(id = 'heister', options = {}) {
   const root = built.root;
   root.name = `${id}-character`;
   root.scale.setScalar(options.scale ?? 1);
-  const animation = attachAnimation(built);
+  const animation = attachAnimation(built, id);
   const info = CHARACTER_INFO.find((item) => item.id === id);
   const dispose = () => {
     const geometries = new Set();

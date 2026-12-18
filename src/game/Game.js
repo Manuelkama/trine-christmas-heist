@@ -1,24 +1,139 @@
 import * as THREE from 'three';
 import { GAME_CONFIG, TREE_SPAWNS, DELIVERY_POINT, KISKO_TYPES, CAMPUS_LOCATIONS, CAMPUS_ROADS, SHRINE_POSITIONS, SIGNAL_POSITIONS, BUILDINGS } from './config.js';
 import { createWorld, createChristmasTree, createKiskoShrine, heightAt } from './world.js';
+import { CAMPUS_LAND } from './campus-data.js';
 import { createPlayer } from './player.js';
 import { createGuard, GUARD_ROUTES } from './guards.js';
 import { buildNavGrid, findPath, navLineClear } from './nav.js';
 import { InputController } from './input.js';
-import { createSnowfall, attachTreeGlow, attachShrineGlow } from './effects.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createSnowfall, attachTreeGlow, attachShrineGlow, createWindowShatter } from './effects.js';
+import { createScooters, drainBattery, canRide, SCOOTER_SPEED, SCOOTER_DECK_HEIGHT, SCOOTER_MOUNT_RADIUS } from './scooters.js';
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
-// Drawing-buffer budget (~3.4 Mpx): cap pixel ratio by total pixels, not
+// Drawing-buffer budget (~3.7 Mpx): cap pixel ratio by total pixels, not
 // just DPR, so a large/retina window cannot multiply fill cost unchecked.
-// 1512x982 @DPR2 -> 1.51 (was 1.75), 1920x1080 @DPR2 -> 1.28, phones keep
-// the 1.75 cap, DPR1 desktops are unchanged.
-const MAX_DRAWING_BUFFER_PIXELS = 3_400_000;
+// 1512x982 @DPR2 -> 1.58, 1920x1080 @DPR2 -> 1.34, phones keep the 1.75
+// cap. Windows up to 4.2 Mpx CSS area never render below native 1.0 (the
+// old 0.75 floor downscaled a 2560x1440 DPR1 desktop to 0.96, a soft
+// upscale); only larger surfaces (4K/ultrawide) may go below 1.0, to 0.75.
+const MAX_DRAWING_BUFFER_PIXELS = 3_700_000;
 function pixelRatioFor(width, height) {
   const dpr = window.devicePixelRatio || 1;
-  const budget = Math.sqrt(MAX_DRAWING_BUFFER_PIXELS / Math.max(1, width * height));
-  return clamp(Math.min(dpr, 1.75, budget), 0.75, 1.75);
+  const cssPixels = Math.max(1, width * height);
+  const budget = Math.sqrt(MAX_DRAWING_BUFFER_PIXELS / cssPixels);
+  const floor = cssPixels <= 4_200_000 ? Math.min(dpr, 1) : 0.75;
+  return clamp(Math.min(dpr, 1.75, budget), floor, 1.75);
+}
+
+// One winter-afternoon sun for the whole rig (directional light, sky-dome
+// warm patch, PMREM environment glow, shadow follow): offset length 486 m,
+// elevation 34 degrees (was 38.1), so shadows run 1.48x object height
+// (was 1.28x) without the grazing-angle acne a true December-noon 27
+// degrees would cause on flat ground. No sun disc and no bloom anywhere:
+// the user found glow/blinding light unacceptable (v0.20.2), guide beam
+// stays off.
+const SUN_OFFSET = new THREE.Vector3(-337, 272, 221);
+const SUN_DIRECTION = SUN_OFFSET.clone().normalize(); // toward the sun
+const SHADOW_HALF_EXTENT = 105; // metres either side of the player
+const SHADOW_MAP_SIZE = 2048;
+const SHADOW_TEXEL = (SHADOW_HALF_EXTENT * 2) / SHADOW_MAP_SIZE; // 0.103 m
+// Shadow-camera axes (three lookAt convention: z from target to sun,
+// x = up x z, y = z x x), used to snap the follow centre to whole texels
+// in updateCamera so shadow edges stop swimming as the player moves.
+const SHADOW_AXIS_X = new THREE.Vector3(0, 1, 0).cross(SUN_DIRECTION).normalize();
+const SHADOW_AXIS_Y = SUN_DIRECTION.clone().cross(SHADOW_AXIS_X).normalize();
+
+// Display-space (final sRGB) colour as a vec3 for the sky-dome shader,
+// which writes finished pixels: no tone-mapping / colour-space chunk, so
+// its horizon can match the fogged-ground horizon exactly.
+const displayColor = (hex) => new THREE.Vector3(
+  ((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255,
+);
+
+// Gradient sky dome: pale horizon (exactly the tone-mapped fog colour, see
+// constructor) rising to a deeper winter blue-grey zenith, with a capped
+// warm patch toward the sun azimuth near the horizon (peak display
+// luminance 0.79, no disc, nothing blinding). One draw call, ~1.3k
+// triangles, depth-write off, drawn first; it follows the camera in
+// updateCamera so the 1500 m radius always sits inside the 1800 m far
+// plane. Replaces the flat clear colour, which read as a solid wall.
+function createSkyDome() {
+  const material = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    uniforms: {
+      horizonColor: { value: displayColor(0xa7c4c5) },
+      midColor: { value: displayColor(0x92b2c1) },
+      zenithColor: { value: displayColor(0x6d92a9) },
+      warmColor: { value: displayColor(0xecd9b8) },
+      sunAzimuth: { value: new THREE.Vector2(SUN_OFFSET.x, SUN_OFFSET.z).normalize() },
+    },
+    vertexShader: /* glsl */`
+      varying vec3 vDirection;
+      void main() {
+        vDirection = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: /* glsl */`
+      uniform vec3 horizonColor;
+      uniform vec3 midColor;
+      uniform vec3 zenithColor;
+      uniform vec3 warmColor;
+      uniform vec2 sunAzimuth;
+      varying vec3 vDirection;
+      void main() {
+        vec3 dir = normalize(vDirection);
+        float h = clamp(dir.y, 0.0, 1.0);
+        vec3 color = mix(horizonColor, midColor, smoothstep(0.0, 0.18, h));
+        color = mix(color, zenithColor, smoothstep(0.12, 0.65, h));
+        float azimuth = pow(max(dot(normalize(dir.xz), sunAzimuth), 0.0), 3.0);
+        color = mix(color, warmColor, azimuth * pow(1.0 - h, 3.0) * 0.38);
+        gl_FragColor = vec4(color, 1.0);
+      }`,
+  });
+  const dome = new THREE.Mesh(
+    new THREE.SphereGeometry(1500, 40, 16, 0, Math.PI * 2, 0, Math.PI * 0.54),
+    material,
+  );
+  dome.renderOrder = -1;
+  dome.frustumCulled = false;
+  return dome;
+}
+
+// Outdoor image-based lighting source for PMREM: the same sky gradient the
+// dome shows, a green-grey ground bounce below the horizon, and a soft
+// warm glow around the sun direction (peak linear 2.0, for car/glass
+// speculars only; diffuse sees the blurred average). Replaces the indoor
+// RoomEnvironment, whose bright boxes reflected as interior light on cars
+// and washed the overcast scene. One-time PMREM cost, zero per-frame cost.
+function createSkyEnvironmentScene() {
+  const geometry = new THREE.SphereGeometry(50, 48, 24);
+  const positions = geometry.attributes.position;
+  const colors = new Float32Array(positions.count * 3);
+  const zenith = new THREE.Color('#6e93ab').multiplyScalar(1.15);
+  const horizon = new THREE.Color('#b9cdd6');
+  const ground = new THREE.Color('#55634c').multiplyScalar(0.8);
+  const warm = new THREE.Color(1.0, 0.82, 0.58);
+  const dir = new THREE.Vector3();
+  const color = new THREE.Color();
+  for (let i = 0; i < positions.count; i += 1) {
+    dir.fromBufferAttribute(positions, i).normalize();
+    if (dir.y >= 0) color.copy(horizon).lerp(zenith, Math.pow(dir.y, 0.65));
+    else color.copy(horizon).lerp(ground, Math.min(1, -dir.y * 2.2));
+    const sunAmount = Math.max(dir.dot(SUN_DIRECTION), 0);
+    const glow = Math.pow(sunAmount, 18) * 1.6 + Math.pow(sunAmount, 6) * 0.22;
+    color.r += warm.r * glow;
+    color.g += warm.g * glow;
+    color.b += warm.b * glow;
+    colors.set([color.r, color.g, color.b], i * 3);
+  }
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+    vertexColors: true, side: THREE.BackSide,
+  })));
+  return scene;
 }
 const distance2D = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 
@@ -103,12 +218,19 @@ export class Game {
     const width = mount.clientWidth || window.innerWidth;
     const height = mount.clientHeight || window.innerHeight;
     this.scene = new THREE.Scene();
-    // Sky/fog matched: fog is tone-mapped in material shaders but the
-    // background clear colour is not, so the background is the ACES result
-    // (exposure 0.95) of the fog colour. Distant ground now fades exactly
-    // into the sky instead of a lighter fog band against a darker sky.
-    this.scene.background = new THREE.Color('#b7c7ce');
-    this.scene.fog = new THREE.FogExp2('#9fb4c0', 0.00045);
+    // Sky/fog matched exactly (verified numerically against three r180's
+    // ACES shader): fog blends in linear space and is tone-mapped, while
+    // the clear colour / sky dome are not, so background and dome horizon
+    // are the ACES-at-exposure-0.95 display result of the fog colour
+    // #9db2c2, which is #a7c4c5. The old pair (#9fb4c0 -> #b7c7ce) was off
+    // by up to 0.055 in the red channel, a visible horizon step. Density
+    // 0.00055 (was 0.00045): 2.7% fog at 300 m, 10.3% at 600 m, 26% at
+    // 1000 m (was 1.8/7.0/18.3%) — winter aerial perspective that softens
+    // the far campus and the shadow-frustum edge without hiding landmarks.
+    this.scene.background = new THREE.Color('#a7c4c5');
+    this.scene.fog = new THREE.FogExp2('#9db2c2', 0.00055);
+    this.skyDome = createSkyDome();
+    this.scene.add(this.skyDome);
     // Far plane 1800 m covers the whole 1264x1056 m campus diagonal from
     // any corner; near 0.25 (camera sits 7.2 m behind the player) gives
     // far better depth precision for roads/decals than 0.1/3200 did.
@@ -125,39 +247,59 @@ export class Game {
     this.renderer.domElement.setAttribute('aria-label', '3D Trine campus game. Use WASD or the on-screen joystick to move.');
     mount.replaceChildren(this.renderer.domElement);
 
-    // Image-based lighting: subtle reflections on cars, glass, skin. Kept
-    // low (0.45) so the bright indoor RoomEnvironment cannot wash out the
-    // overcast outdoor scene or read as blinding light; it also caps the
-    // async-loaded GLB cars/characters that arrive after the setup pass
-    // below. No bloom anywhere (user found the glow blinding, v0.20.2).
+    // Image-based lighting from the outdoor sky gradient above (not an
+    // indoor room): sky-blue reflections on cars/glass, green-grey bounce
+    // from below. Intensity 0.34: note three r180 overwrites the
+    // envMapIntensity uniform with scene.environmentIntensity for every
+    // material whose own envMap is null, so this single value is the
+    // effective cap for the whole scene including async GLB loads, and
+    // per-material envMapIntensity in the tune pass below does not stack
+    // on top of it. No bloom anywhere (user found glow blinding, v0.20.2).
     try {
       const pmrem = new THREE.PMREMGenerator(this.renderer);
-      this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-      this.scene.environmentIntensity = 0.45;
+      const skyScene = createSkyEnvironmentScene();
+      this.scene.environment = pmrem.fromScene(skyScene, 0.04).texture;
+      this.scene.environmentIntensity = 0.34;
+      skyScene.traverse((object) => {
+        object.geometry?.dispose();
+        object.material?.dispose();
+      });
       pmrem.dispose();
     } catch { /* environment is optional */ }
-    const hemisphere = new THREE.HemisphereLight('#dfeef5', '#5d6b5e', 1.15);
+    // Sun/ambient ratio is the contact-shadow lever available without a
+    // post chain (SSAO would need a composer + depth/normal prepass:
+    // roughly double the draw calls plus full-screen passes at ~3.7 Mpx,
+    // and would bypass MSAA unless the target is multisampled). Sun 2.65
+    // at 34 degrees + hemisphere 0.95 + env ~0.47 (pi * upper-sky
+    // luminance 0.44 * 0.34) keeps sunlit ground at the old total
+    // (~2.90 vs ~2.95 irradiance units, exposure unchanged at 0.95)
+    // while shade drops from ~56% to ~49% of sunlit, so objects
+    // sit into their shadows instead of floating on flat ambient.
+    const hemisphere = new THREE.HemisphereLight('#d9eaf4', '#66755f', 0.95);
     this.scene.add(hemisphere);
-    const sun = new THREE.DirectionalLight('#fff2df', 2.1);
-    sun.position.set(-320, 300, 210);
+    const sun = new THREE.DirectionalLight('#ffe7c2', 2.65);
+    sun.position.copy(SUN_OFFSET);
     sun.castShadow = true;
-    // Tight follow frustum (sun tracks the player in updateCamera):
-    // 2048 map over +/-115 m = 11.2 cm/texel, sharper than the old
-    // 3072 over +/-190 m (12.4 cm/texel) with 56% fewer shadow texels
-    // redrawn per frame. Near/far bracket the ~486 m sun offset (the old
-    // default far=500 barely reached the player). normalBias does the
-    // acne/peter-panning work at this texel size; shadow.radius is
-    // ignored by PCFSoftShadowMap, so it is deliberately left alone.
-    sun.shadow.mapSize.set(2048, 2048);
-    sun.shadow.camera.left = -115;
-    sun.shadow.camera.right = 115;
-    sun.shadow.camera.top = 115;
-    sun.shadow.camera.bottom = -115;
-    sun.shadow.camera.near = 240;
-    sun.shadow.camera.far = 760;
+    // Tight follow frustum (sun tracks the player in updateCamera,
+    // texel-snapped): 2048 map over +/-105 m = 10.3 cm/texel (was
+    // +/-115 m = 11.2 cm), same 4.2 Mtexel shadow pass redrawn per frame.
+    // Near/far 350/625 bracket the 486 m sun offset plus the frustum's
+    // along-light extent (~87 m horizontal + ~21 m of building/terrain
+    // height), halving the old 240-760 depth range for ~1.9x depth
+    // precision. normalBias 0.25 (2.4 texels, was 0.35 = 3.1) pulls the
+    // shadow edge ~0.37 m from a ground contact point instead of ~0.45 m
+    // (less peter-panning at feet/bases); shadow.radius is ignored by
+    // PCFSoftShadowMap, so it is deliberately left alone.
+    sun.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+    sun.shadow.camera.left = -SHADOW_HALF_EXTENT;
+    sun.shadow.camera.right = SHADOW_HALF_EXTENT;
+    sun.shadow.camera.top = SHADOW_HALF_EXTENT;
+    sun.shadow.camera.bottom = -SHADOW_HALF_EXTENT;
+    sun.shadow.camera.near = 350;
+    sun.shadow.camera.far = 625;
     sun.shadow.camera.updateProjectionMatrix();
-    sun.shadow.bias = -0.0002;
-    sun.shadow.normalBias = 0.35;
+    sun.shadow.bias = -0.00015;
+    sun.shadow.normalBias = 0.25;
     this.scene.add(sun);
 
     // Direct rendering, no EffectComposer: the old RenderPass+OutputPass
@@ -169,8 +311,10 @@ export class Game {
     // Material sanity pass, run after the world and again at the end of
     // the constructor for guards/tree/shrines: untouched envMapIntensity
     // defaults (1) become 0.45 for rough diffuse surfaces, 0.9 for
-    // metal/glossy ones (car paint, glass, chrome, water), on top of
-    // environmentIntensity 0.45; every texture gets max anisotropy
+    // metal/glossy ones (car paint, glass, chrome, water) — but see the
+    // environmentIntensity note above: three r180 overrides that uniform
+    // for scene-environment materials, so 0.34 is what actually applies.
+    // Every texture gets max anisotropy
     // (capped at 16) for roads/ground seen at grazing angles. Async GLB
     // loads arrive later and rely on the environmentIntensity cap.
     const maxAnisotropy = Math.min(16, this.renderer.capabilities.getMaxAnisotropy?.() || 1);
@@ -252,6 +396,17 @@ export class Game {
     this.playerSprinting = false;
     this.playerMoving = false;
     this.spawnPoint = { x: this.playerGroup.position.x, z: this.playerGroup.position.z };
+    // E-scooters (v0.25.0): deterministic-random clear spots just off
+    // paths/roads, clear of buildings/props/gameplay points. Created
+    // after the static-world freeze so they stay dynamic.
+    this.scooters = createScooters(this.scene, {
+      roads: CAMPUS_ROADS,
+      isBlocked: (x, z, r) => this.pointBlocked(x, z, r, true),
+      heightAt,
+      avoidPoints: [this.spawnPoint, DELIVERY_POINT, ...TREE_SPAWNS, ...SHRINE_POSITIONS, ...SIGNAL_POSITIONS],
+    });
+    this.ridingScooter = null;
+    this.scooterDeadToastAt = -10;
     this.setupMode();
 
     this.snowfall = createSnowfall();
@@ -345,7 +500,8 @@ export class Game {
 
     this.handleInput(delta);
     this.playerGroup.position.y = heightAt(this.playerGroup.position.x, this.playerGroup.position.z)
-      + (this.jumpHeight || 0);
+      + (this.jumpHeight || 0)
+      + (this.ridingScooter ? SCOOTER_DECK_HEIGHT : 0);
     if (this.mode === 'christmas-heist' || this.mode === 'artifact' || this.mode === 'traitor') this.updateGuards(delta);
     this.updateMode(delta);
     this.updateShrines(delta);
@@ -379,6 +535,12 @@ export class Game {
     this.cameraYaw += controls.cameraDelta;
     this.cameraPitch = clamp(this.cameraPitch + controls.cameraPitchDelta, -0.58, 0.92);
     const actions = this.input.consumeActions();
+    // Riding: E / INTERACT button (or Space/JUMP) hops off.
+    if (this.ridingScooter && (actions.interact || actions.jump)) {
+      this.dismountScooter('You hop off the scooter. Walk into it to ride again.');
+      actions.interact = false;
+      actions.jump = false;
+    }
     if (actions.interact) this.interact();
     if (actions.cyclePower) this.cyclePower();
     if (actions.ability) this.activatePower();
@@ -392,21 +554,23 @@ export class Game {
     const magnitude = Math.hypot(moveX, moveZ);
     if (magnitude > 1) { moveX /= magnitude; moveZ /= magnitude; }
     const moving = magnitude > 0.035;
-    const sprinting = moving && controls.sprint && this.stamina > 1 && !controls.crouch;
-    const crouching = controls.crouch;
+    const riding = Boolean(this.ridingScooter);
+    const sprinting = !riding && moving && controls.sprint && this.stamina > 1 && !controls.crouch;
+    const crouching = !riding && controls.crouch;
     this.playerCrouching = crouching;
     this.playerSprinting = sprinting;
     this.playerMoving = moving;
     let speed = sprinting ? GAME_CONFIG.playerSprintSpeed : GAME_CONFIG.playerWalkSpeed;
     if (crouching) speed *= 0.5;
-    if (this.isCarrying) speed *= GAME_CONFIG.playerCarrySpeedMultiplier;
+    if (riding) speed = SCOOTER_SPEED * Math.min(1, magnitude); // analog throttle
+    else if (this.isCarrying) speed *= GAME_CONFIG.playerCarrySpeedMultiplier;
     if (sprinting) this.stamina = Math.max(0, this.stamina - 22 * delta);
     else this.stamina = Math.min(100, this.stamina + 17 * delta);
 
     // Fortnite-style movement: slower top speeds, smooth acceleration and
     // deceleration, gradual turning, and a crouch-slide out of a sprint.
     if (!this.velocity) this.velocity = { x: 0, z: 0 };
-    const sliding = this.slideUntil && this.elapsed < this.slideUntil;
+    const sliding = !riding && this.slideUntil && this.elapsed < this.slideUntil;
     if (crouching && sprinting === false && this.wasSprinting && moving && !sliding
       && (this.slideCooldownUntil || 0) < this.elapsed) {
       this.slideUntil = this.elapsed + 0.85;
@@ -423,7 +587,8 @@ export class Game {
       targetVX = this.slideDir.x * slideSpeed;
       targetVZ = this.slideDir.z * slideSpeed;
     }
-    const accel = moving || sliding ? 7.5 : 10.5;
+    // Scooter: gentler accel/coast and wider turning than on foot.
+    const accel = riding ? (moving ? 2.6 : 1.8) : moving || sliding ? 7.5 : 10.5;
     const blend = 1 - Math.exp(-accel * delta);
     this.velocity.x += (targetVX - this.velocity.x) * blend;
     this.velocity.z += (targetVZ - this.velocity.z) * blend;
@@ -437,18 +602,22 @@ export class Game {
       let turn = desiredYaw - this.playerGroup.rotation.y;
       while (turn > Math.PI) turn -= Math.PI * 2;
       while (turn < -Math.PI) turn += Math.PI * 2;
-      this.playerGroup.rotation.y += turn * Math.min(1, delta * 11);
-      this.playerGroup.rotation.z = THREE.MathUtils.clamp(-turn * 0.22, -0.16, 0.16);
+      this.playerGroup.rotation.y += turn * Math.min(1, delta * (riding ? 5.5 : 11));
+      // Lean into turns, deeper on the scooter.
+      this.playerGroup.rotation.z = THREE.MathUtils.clamp(-turn * (riding ? 0.4 : 0.22), riding ? -0.3 : -0.16, riding ? 0.3 : 0.16);
     } else {
       this.playerGroup.rotation.z *= 0.85;
     }
     this.playerMoving = velMag > 0.4;
-    this.player.updateAnimation(this.elapsed, velMag > 0.4, sprinting || sliding, crouching || sliding);
+    if (riding) this.playerSprinting = velMag > 5; // FOV kick + guard noise at speed
+    // Standing on the deck: idle pose, no run cycle, no crouch.
+    this.player.updateAnimation(this.elapsed, !riding && velMag > 0.4, sprinting || sliding, crouching || sliding);
+    this.updateScooter(delta, velMag);
 
     // Real jump arc with gravity instead of a fixed hop.
     if (this.jumpHeight === undefined) { this.jumpHeight = 0; this.jumpVelocity = 0; }
-    if (actions.jump && !crouching && this.jumpHeight <= 0.001) {
-      this.jumpVelocity = 5.4;
+    if (actions.jump && !riding && !crouching && this.jumpHeight <= 0.001) {
+      this.jumpVelocity = 7.4; // higher, normal-feeling jump
     }
     if (this.jumpVelocity !== 0 || this.jumpHeight > 0) {
       this.jumpHeight += this.jumpVelocity * delta;
@@ -497,7 +666,7 @@ export class Game {
   }
 
   tryMove(nextX, nextZ) {
-    const radius = 0.48;
+    const radius = this.ridingScooter ? 0.55 : 0.48;
     const boundary = GAME_CONFIG.world.boundary - radius;
     const depthBoundary = GAME_CONFIG.world.depthBoundary - radius;
     if (Math.abs(nextX) < boundary && !this.pointBlocked(nextX, this.playerGroup.position.z, radius)) {
@@ -516,8 +685,19 @@ export class Game {
     }
     const playerPosition = this.playerGroup.position;
     if (this.sun) {
-      this.sun.position.set(playerPosition.x - 320, 300, playerPosition.z + 210);
-      this.sun.target.position.set(playerPosition.x, 0, playerPosition.z);
+      // Shadow follow, snapped to whole shadow texels in light space:
+      // the frustum centre only moves in 10.3 cm steps along the shadow
+      // camera axes, so the texel grid is fixed in the world between
+      // steps and shadow edges no longer swim/shimmer while walking
+      // (centre error <= half a texel per axis, negligible at +/-105 m).
+      const centre = this.tempVector.copy(playerPosition);
+      const snapX = Math.round(centre.dot(SHADOW_AXIS_X) / SHADOW_TEXEL) * SHADOW_TEXEL
+        - centre.dot(SHADOW_AXIS_X);
+      const snapY = Math.round(centre.dot(SHADOW_AXIS_Y) / SHADOW_TEXEL) * SHADOW_TEXEL
+        - centre.dot(SHADOW_AXIS_Y);
+      centre.addScaledVector(SHADOW_AXIS_X, snapX).addScaledVector(SHADOW_AXIS_Y, snapY);
+      this.sun.target.position.copy(centre);
+      this.sun.position.copy(centre).add(SUN_OFFSET);
       this.sun.target.updateMatrixWorld();
     }
     const distance = 7.2;
@@ -529,20 +709,38 @@ export class Game {
       playerPosition.z + Math.cos(this.cameraYaw) * horizontalDistance,
     );
     this.camera.position.lerp(desired, 1 - Math.exp(-6.2 * delta));
+    // Never let the camera sink through the floor (pitching down on a
+    // slope used to bury it): keep it at least 0.6 m above the terrain
+    // under the camera itself, every frame.
+    const cameraFloorY = heightAt(this.camera.position.x, this.camera.position.z) + 0.6;
+    if (this.camera.position.y < cameraFloorY) this.camera.position.y = cameraFloorY;
     this.tempVector.set(playerPosition.x, playerPosition.y + targetHeight, playerPosition.z);
     this.camera.lookAt(this.tempVector);
-    // Keep only the five nearest campus labels visible to prevent text clutter in dense areas.
-    const nearbyLabels = this.locationLabels
+    if (this.skyDome) {
+      // Dome rides with the camera (1500 m radius inside the 1800 m far
+      // plane from anywhere on campus). updateMatrix() because the
+      // static-world freeze pass set matrixAutoUpdate=false on it.
+      this.skyDome.position.copy(this.camera.position);
+      this.skyDome.updateMatrix();
+    }
+    // Keep only the five nearest campus labels visible to prevent text
+    // clutter in dense areas; lot numbers are exempt so "LOT 12" is not
+    // crowded out by building labels in the academic core.
+    const withDistance = this.locationLabels
       .map((item) => ({ item, distance: Math.hypot(item.x - playerPosition.x, item.z - playerPosition.z) }))
       .filter((entry) => entry.distance < 85)
-      .sort((a, b) => a.distance - b.distance)
-      .slice(0, 5);
+      .sort((a, b) => a.distance - b.distance);
+    const nearbyLabels = [
+      ...withDistance.filter((entry) => !entry.item.isLot).slice(0, 5),
+      ...withDistance.filter((entry) => entry.item.isLot),
+    ];
     const visibleLabels = new Set(nearbyLabels.map((entry) => entry.item));
     for (const item of this.locationLabels) item.sprite.visible = visibleLabels.has(item);
   }
 
   interact(auto = false) {
     const position = this.playerGroup.position;
+    if (!this.ridingScooter && this.tryMountScooter()) return;
     if ((this.mode === 'christmas-heist' || this.mode === 'artifact') && !this.isCarrying && distance2D(position, this.treeLocation) < GAME_CONFIG.interactionRadius + 1.8) {
       this.isCarrying = true;
       this.gamePhase = 'deliver';
@@ -584,7 +782,63 @@ export class Game {
       this.onToast('Move into the golden ring to deliver the tree.');
       return;
     }
-    if (!auto) this.onToast('Just walk into the tree, a shrine, or the golden ring. No button needed.');
+    if (!auto) this.onToast('Just walk into the tree, a shrine, a scooter, or the golden ring. No button needed.');
+  }
+
+  // ---- E-scooters ----
+  tryMountScooter() {
+    const position = this.playerGroup.position;
+    for (const scooter of this.scooters || []) {
+      const dist = Math.hypot(position.x - scooter.group.position.x, position.z - scooter.group.position.z);
+      if (dist > 2.6) scooter.mountArmed = true; // re-arm once you walk away
+      if (dist >= SCOOTER_MOUNT_RADIUS || !scooter.mountArmed) continue;
+      if (!canRide(scooter)) {
+        if (this.elapsed - this.scooterDeadToastAt > 4) {
+          this.scooterDeadToastAt = this.elapsed;
+          this.onToast('That scooter is dead — battery empty. Find another one.');
+        }
+        return true;
+      }
+      this.ridingScooter = scooter;
+      scooter.mountArmed = false;
+      scooter.group.rotation.z = 0;
+      if (scooter.kickstand) scooter.kickstand.rotation.z = 1.35; // tucked up
+      this.jumpHeight = 0; this.jumpVelocity = 0;
+      this.onToast(`Scooter! ${Math.ceil(scooter.battery)}s of battery. E or Space to hop off.`);
+      this.emitHud(true);
+      return true;
+    }
+    return false;
+  }
+
+  dismountScooter(message) {
+    const scooter = this.ridingScooter;
+    if (!scooter) return;
+    this.ridingScooter = null;
+    scooter.mountArmed = false; // walk away and back to re-mount
+    scooter.x = scooter.group.position.x;
+    scooter.z = scooter.group.position.z;
+    scooter.group.rotation.z = 0.07; // parked lean
+    if (scooter.kickstand) scooter.kickstand.rotation.z = 0.55;
+    this.velocity = { x: 0, z: 0 };
+    if (message) this.onToast(message);
+    this.emitHud(true);
+  }
+
+  updateScooter(delta, velMag) {
+    const scooter = this.ridingScooter;
+    if (!scooter) return;
+    // Battery: 60 seconds of riding, per scooter, no recharge.
+    if (drainBattery(scooter, delta, true)) {
+      this.dismountScooter('Battery dead. The scooter rolls to a stop — find another one.');
+      return;
+    }
+    const p = this.playerGroup.position;
+    scooter.group.position.set(p.x, heightAt(p.x, p.z), p.z);
+    scooter.group.rotation.y = this.playerGroup.rotation.y;
+    scooter.group.rotation.z = this.playerGroup.rotation.z; // lean together
+    scooter.x = p.x; scooter.z = p.z;
+    for (const wheel of scooter.wheels) wheel.rotation.x -= (velMag * delta) / 0.14;
   }
 
   updateGuideBeam() {
@@ -699,7 +953,7 @@ export class Game {
     const mapX = (x) => width / 2 + (x - px) * scale;
     const mapY = (z) => height / 2 + (z - pz) * scale;
     ctx.clearRect(0, 0, width, height);
-    ctx.fillStyle = '#dfe9e4';
+    ctx.fillStyle = '#c9dcbd';
     ctx.fillRect(0, 0, width, height);
     // Roads: pale paths, grey streets with white casing.
     for (const pass of [0, 1]) {
@@ -719,6 +973,17 @@ export class Game {
         }
       }
     }
+    // Real parking polygons (not fake 48x30 rectangles) under the places.
+    ctx.fillStyle = '#9aa3a8';
+    ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+    ctx.lineWidth = 1.2;
+    for (const land of CAMPUS_LAND) {
+      if (land.kind !== 'parking') continue;
+      ctx.beginPath();
+      land.poly.forEach(([x, z], i) => (i ? ctx.lineTo(mapX(x), mapY(z)) : ctx.moveTo(mapX(x), mapY(z))));
+      ctx.closePath();
+      ctx.fill(); ctx.stroke();
+    }
     // Buildings and fields with name labels when close.
     ctx.textAlign = 'center';
     for (const place of CAMPUS_LOCATIONS) {
@@ -728,12 +993,21 @@ export class Game {
       const w = Math.max(7, place.w * scale);
       const h = Math.max(5, place.d * scale);
       const field = ['soccer', 'practice', 'football', 'stadium', 'baseball', 'softball', 'tennis', 'golf'].includes(place.kind);
-      ctx.fillStyle = field ? '#7fb069' : place.kind === 'parking' ? '#c3c9cc' : '#b5654a';
-      ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.roundRect(x - w / 2, y - h / 2, w, h, 3);
-      ctx.fill(); ctx.stroke();
+      if (place.kind !== 'parking') {
+        ctx.fillStyle = field ? '#7fb069' : '#b5654a';
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.roundRect(x - w / 2, y - h / 2, w, h, 3);
+        ctx.fill(); ctx.stroke();
+      } else if (Math.hypot(place.x - px, place.z - pz) < 240) {
+        // Lot number on the real polygon.
+        ctx.font = '700 13px -apple-system, Arial, sans-serif';
+        ctx.fillStyle = 'rgba(255,255,255,0.9)';
+        ctx.fillText(place.name.toUpperCase(), x + 1, y + 5);
+        ctx.fillStyle = '#22303c';
+        ctx.fillText(place.name.toUpperCase(), x, y + 4);
+      }
       if (place.kind === 'building' && Math.hypot(place.x - px, place.z - pz) < 150) {
         ctx.font = '600 15px -apple-system, Arial, sans-serif';
         ctx.fillStyle = 'rgba(255,255,255,0.85)';
@@ -748,16 +1022,25 @@ export class Game {
     this.shrinePositions.forEach((shrine) => {
       if (shrine.collected) return;
       const [x, y] = clampToEdge(mapX(shrine.x), mapY(shrine.z));
-      ctx.fillStyle = '#17b6a6';
+      ctx.fillStyle = '#2a9d8f';
       ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.4;
       ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     });
+    // Scooters (teal dots; grey when the battery is dead).
+    for (const scooter of this.scooters || []) {
+      const x = mapX(scooter.group.position.x);
+      const y = mapY(scooter.group.position.z);
+      if (x < 0 || x > width || y < 0 || y > height) continue;
+      ctx.fillStyle = scooter.battery > 0 ? '#2a9d8f' : '#8a949c';
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, 5.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
     // Guards.
     for (const guard of this.guards || []) {
       const x = mapX(guard.group.position.x);
       const y = mapY(guard.group.position.z);
       if (x < 0 || x > width || y < 0 || y > height) continue;
-      ctx.fillStyle = guard.state === 'chase' ? '#e63946' : guard.state === 'suspicious' ? '#f77f00' : '#5a6b7a';
+      ctx.fillStyle = guard.state === 'chase' ? '#e63946' : guard.state === 'suspicious' ? '#e07b2a' : '#5a6b7a';
       ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.2;
       ctx.beginPath(); ctx.arc(x, y, 6.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     }
@@ -1016,6 +1299,7 @@ export class Game {
         let rate = Math.max(0.25, 1.55 - dist / 26);
         if (this.playerCrouching) rate *= 0.45;
         if (this.playerSprinting) rate *= 1.5;
+        if (this.ridingScooter) rate *= 1.35; // fast + whirring motor is conspicuous
         if (!this.playerMoving) rate *= 0.65;
         if (this.isCarrying) rate *= 1.35;
         if (noisy) rate *= 0.5;
@@ -1088,6 +1372,7 @@ export class Game {
       this.emitHud(true);
       return;
     }
+    if (this.ridingScooter) this.dismountScooter(null); // scooter stays at the catch spot
     this.caughtCount += 1;
     const droppedTree = this.isCarrying;
     this.isCarrying = false;
@@ -1242,15 +1527,7 @@ export class Game {
 
   updateMode(delta) {
     if (this.mode === 'window-panic') {
-      for (const shard of this.shards || []) {
-        shard.life -= delta;
-        shard.mesh.position.addScaledVector(shard.velocity, delta);
-        shard.velocity.y -= 9.8 * delta;
-        shard.mesh.rotation.x += delta * 7;
-        shard.mesh.rotation.y += delta * 5;
-        if (shard.life <= 0) { this.scene.remove(shard.mesh); shard.mesh.geometry.dispose(); }
-      }
-      this.shards = (this.shards || []).filter((shard) => shard.life > 0);
+      this.shatters = (this.shatters || []).filter((s) => s.update(delta));
       // Windows stay fixed on their facades (spinning made them edge-on
       // and unhittable half the time).
       return;
@@ -1360,7 +1637,7 @@ export class Game {
   setupWindowTargets() {
     const colors = ['#e63946', '#f77f00', '#ffd60a', '#2a9d8f', '#4361ee', '#9d4edd', '#ff5d8f', '#00b4d8'];
     this.windowTargets = [];
-    this.shards = [];
+    this.shatters = [];
     // Occluders for shootWindow(): every footprint with an approximate roof
     // height, so a pane on the far side of a building cannot be shot
     // through it.
@@ -1501,22 +1778,9 @@ export class Game {
     target.destroyed = true;
     this.scene.remove(target.mesh);
     this.modeScore += 1;
-    // Shatter: 14 colored shards with gravity.
-    const shardGeo = new THREE.TetrahedronGeometry(0.22);
-    const shardMat = new THREE.MeshStandardMaterial({
-      color: target.color, roughness: 0.2, transparent: true, opacity: 0.9,
-      emissive: target.color, emissiveIntensity: 0.4,
-    });
-    for (let i = 0; i < 14; i += 1) {
-      const mesh = new THREE.Mesh(shardGeo, shardMat);
-      mesh.position.set(target.x, target.y, target.z);
-      this.scene.add(mesh);
-      this.shards.push({
-        mesh,
-        life: 0.9,
-        velocity: new THREE.Vector3((Math.random() - 0.5) * 7, Math.random() * 4.5, (Math.random() - 0.5) * 7),
-      });
-    }
+    // Shatter: pooled 18-shard burst from effects.js (no per-shot allocation).
+    this.shatters.push(createWindowShatter(this.scene,
+      { x: target.x, y: target.y, z: target.z }, target.color));
     this.onToast(`Shattered! ${this.modeScore} / ${this.modeGoal}`);
     this.emitHud(true);
     if (this.modeScore >= this.modeGoal) {
@@ -1538,6 +1802,7 @@ export class Game {
         moving: this.playerMoving,
         sprinting: this.playerSprinting,
         crouching: this.playerCrouching,
+        riding: Boolean(this.ridingScooter),
       });
     }
     for (const remote of this.remotePlayers.values()) {
@@ -1567,6 +1832,7 @@ export class Game {
     remote.moving = Boolean(data.moving);
     remote.sprinting = Boolean(data.sprinting);
     remote.crouching = Boolean(data.crouching);
+    remote.riding = Boolean(data.riding);
   }
 
   removeRemotePlayer(id) {
@@ -1614,6 +1880,7 @@ export class Game {
       crosshair: this.mode === 'window-panic',
       modeScore: this.modeScore,
       modeGoal: this.modeGoal,
+      scooterBattery: this.ridingScooter ? Math.ceil(this.ridingScooter.battery) : null,
     });
   }
 

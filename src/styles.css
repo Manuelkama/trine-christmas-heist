@@ -312,17 +312,17 @@ kbd { border-radius: 6px; border: none; background: rgba(255,255,255,0.18); font
   pointer-events: none; transition: background 0.3s, border-color 0.3s;
   z-index: 3; white-space: nowrap;
 }
-.detection-pill #detection-eye { font-size: 15px; color: #9be15d; transition: color 0.3s; }
+.detection-pill #detection-eye { font-size: 15px; color: #7fb069; transition: color 0.3s; }
 .detection-track { width: 110px; height: 6px; border-radius: 999px; background: rgba(255,255,255,0.18); overflow: hidden; }
-.detection-track i { display: block; height: 100%; width: 0; border-radius: 999px; background: #9be15d; transition: width 0.15s linear, background 0.3s; }
-.detection-pill[data-state="seen"] #detection-eye { color: #ffd66b; }
-.detection-pill[data-state="seen"] .detection-track i { background: #ffd66b; }
+.detection-track i { display: block; height: 100%; width: 0; border-radius: 999px; background: #7fb069; transition: width 0.15s linear, background 0.3s; }
+.detection-pill[data-state="seen"] #detection-eye { color: #e8c766; }
+.detection-pill[data-state="seen"] .detection-track i { background: #e8c766; }
 .detection-pill[data-state="suspicious"] { border-color: rgba(255,159,67,0.7); }
-.detection-pill[data-state="suspicious"] #detection-eye { color: #ff9f43; }
-.detection-pill[data-state="suspicious"] .detection-track i { background: #ff9f43; }
+.detection-pill[data-state="suspicious"] #detection-eye { color: #e07b2a; }
+.detection-pill[data-state="suspicious"] .detection-track i { background: #e07b2a; }
 .detection-pill[data-state="chased"] { background: rgba(120, 22, 18, 0.55); border-color: rgba(255,90,78,0.8); }
-.detection-pill[data-state="chased"] #detection-eye { color: #ff5a4e; }
-.detection-pill[data-state="chased"] .detection-track i { background: #ff5a4e; }
+.detection-pill[data-state="chased"] #detection-eye { color: #e63946; }
+.detection-pill[data-state="chased"] .detection-track i { background: #e63946; }
 @media (max-width: 640px) { .detection-pill { top: 150px; } .detection-track { width: 70px; } }
 
 .guard-dot { background: #e63946; }
@@ -443,8 +443,8 @@ kbd { border-radius: 6px; border: none; background: rgba(255,255,255,0.18); font
   --glass: rgba(22, 41, 77, 0.44);
   --glass-strong: rgba(16, 32, 61, 0.62);
   --glass-line: rgba(255, 255, 255, 0.28);
-  --glass-blur: blur(32px) saturate(190%) brightness(1.06);
-  --glass-blur-strong: blur(40px) saturate(200%) brightness(1.07);
+  --glass-blur: blur(32px) saturate(130%) brightness(1.02);
+  --glass-blur-strong: blur(40px) saturate(140%) brightness(1.02);
   --specular: inset 0 1px 0 rgba(255,255,255,0.42), inset 0 -1px 0 rgba(255,255,255,0.08),
     inset 1px 0 0 rgba(255,255,255,0.10), inset -1px 0 0 rgba(255,255,255,0.10);
   --radius-sm: 14px; --radius-md: 18px; --radius-lg: 24px; --radius-xl: 32px; --radius-pill: 999px;
@@ -653,10 +653,10 @@ kbd { border-radius: 6px; border: none; background: rgba(255,255,255,0.18); font
 .hud-brand b { font-size: 11px; }
 .hud-brand small { display: none; }
 .objective-card, .timer-card, .map-card, .kisko-card, .stamina-card {
-  background: rgba(10, 24, 40, 0.28) !important;
+  background: rgba(22, 41, 77, 0.32) !important;
   border: 1px solid rgba(255,255,255,0.14) !important;
-  backdrop-filter: blur(14px) saturate(160%);
-  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
   border-radius: 14px; box-shadow: none !important;
 }
 .objective-card { padding: 6px 10px; justify-self: center; max-width: 340px; }
@@ -677,7 +677,7 @@ kbd { border-radius: 6px; border: none; background: rgba(255,255,255,0.18); font
 .radio-pill {
   left: 10px; bottom: 10px; width: min(230px, calc(100vw - 20px));
   padding: 4px 8px 4px 4px; gap: 5px;
-  background: rgba(10, 24, 40, 0.30) !important;
+  background: rgba(22, 41, 77, 0.32) !important;
   border: 1px solid rgba(255,255,255,0.14) !important;
   box-shadow: none !important;
 }
@@ -691,3 +691,21 @@ kbd { border-radius: 6px; border: none; background: rgba(255,255,255,0.18); font
 .radio-btn-main { width: 28px; height: 28px; }
 .radio-btn-main svg { width: 15px; height: 15px; }
 .desktop-help { display: none !important; }
+
+/* Scooter battery pill (v0.25.0): compact, transparent, only while riding. */
+.scooter-pill {
+  position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%);
+  z-index: 35; display: flex; align-items: center; gap: 8px;
+  padding: 5px 12px; border-radius: 999px; color: #fff;
+  background: rgba(22, 41, 77, 0.32);
+  border: 1px solid rgba(255,255,255,0.14);
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  font: 600 10px -apple-system, 'SF Pro Text', 'Helvetica Neue', sans-serif;
+  letter-spacing: 0.08em; pointer-events: none;
+}
+.scooter-pill.hidden { display: none; }
+.scooter-track { width: 90px; height: 4px; border-radius: 999px; background: rgba(255,255,255,0.18); overflow: hidden; }
+.scooter-track i { display: block; height: 100%; width: 100%; border-radius: 999px; background: #2a9d8f; transition: width 0.25s linear; }
+.scooter-pill[data-low="true"] .scooter-track i { background: #ff8a7a; }
+.scooter-pill b { font-size: 11px; font-variant-numeric: tabular-nums; }
