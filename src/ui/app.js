@@ -2,6 +2,18 @@ import { GAME_MODES } from '../game/config.js';
 import { CHARACTERS, preloadHumanModels } from '../game/player.js';
 import { getRadio } from '../game/radio.js';
 import { createMenuSnowfall } from '../game/effects.js';
+import { createMenuPreview } from './menu-preview.js';
+
+// SF-Symbols-style line icons per mode (inline SVG, currentColor).
+const MODE_ICONS = {
+  'christmas-heist': '<path d="M12 3l2.2 4.6L19 9l-3.5 3.3.9 4.9L12 14.8l-4.4 2.4.9-4.9L5 9l4.8-1.4z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 17.2V21" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>',
+  'hide-seek': '<circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M15 15l5.2 5.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>',
+  infection: '<circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>',
+  artifact: '<path d="M12 3l6 6-6 12L6 9z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M6 9h12M12 3L9.5 9 12 21 14.5 9z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>',
+  traitor: '<path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>',
+  'team-tag': '<path d="M5 21V4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M5 4h12l-2.5 4L17 12H5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>',
+  'window-panic': '<rect x="4" y="4" width="16" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 4v16M4 12h16M8 8l2 2M16 8l-2 2" stroke="currentColor" stroke-width="1.4"/>',
+};
 
 function formatTime(seconds) {
   const safe = Math.max(0, Math.floor(seconds));
@@ -14,31 +26,65 @@ export function mountApp(root) {
   root.innerHTML = `
     <main class="app-shell">
       <section class="menu-screen simple-menu" id="menu-screen">
+        <div class="menu-aurora" aria-hidden="true"><i></i><i></i><i></i></div>
         <canvas class="menu-snow" id="menu-snow" aria-hidden="true"></canvas>
-        <div class="simple-menu-inner">
-          <span class="brand-mark">T</span>
-          <h1>Trine</h1>
-          <p class="simple-menu-sub">The Christmas Heist</p>
-          <p class="picker-label">Choose your character</p>
-          <div class="character-row" id="character-row"></div>
-          <p class="picker-label">Choose a mode</p>
-          <div class="mode-list" id="mode-grid"></div>
-          <p class="picker-label">Play with friends (room code)</p>
-          <div class="room-row">
-            <button type="button" class="room-button" id="room-host">Host room</button>
-            <input id="room-code" class="room-input" maxlength="5" placeholder="CODE" aria-label="Room code" />
-            <button type="button" class="room-button" id="room-join">Join</button>
+        <div class="menu-shell">
+          <header class="menu-header">
+            <span class="brand-mark">T</span>
+            <div class="menu-title">
+              <h1>Trine</h1>
+              <p class="simple-menu-sub">The Christmas Heist</p>
+            </div>
+            <p class="menu-header-hint">Pick a character, pick a mode.<br>Walk into things to pick them up.</p>
+          </header>
+          <div class="menu-columns">
+            <section class="menu-panel menu-characters" aria-label="Choose your character">
+              <div class="menu-panel-head">
+                <h2>Character</h2>
+                <span class="menu-panel-count" id="character-count"></span>
+              </div>
+              <div class="character-stage" id="character-stage">
+                <div class="stage-fallback" id="stage-fallback" aria-hidden="true">T</div>
+                <canvas class="character-preview" id="character-preview" aria-label="3D character preview. Drag to spin."></canvas>
+                <button type="button" class="stage-arrow stage-prev" id="stage-prev" aria-label="Previous character">&#8249;</button>
+                <button type="button" class="stage-arrow stage-next" id="stage-next" aria-label="Next character">&#8250;</button>
+                <div class="stage-meta">
+                  <strong id="stage-name"></strong>
+                  <span id="stage-tag"></span>
+                  <em id="stage-tagline"></em>
+                </div>
+              </div>
+              <div class="character-row" id="character-row" role="listbox" aria-label="Characters"></div>
+            </section>
+            <section class="menu-panel menu-modes" aria-label="Choose a mode">
+              <div class="menu-panel-head">
+                <h2>Mode</h2>
+                <span class="menu-panel-count">7 ways to play</span>
+              </div>
+              <div class="mode-list" id="mode-grid"></div>
+              <div class="room-card">
+                <div class="menu-panel-head">
+                  <h2>Play with friends</h2>
+                  <span class="menu-panel-count">Room code</span>
+                </div>
+                <div class="room-row">
+                  <button type="button" class="room-button" id="room-host">Host room</button>
+                  <input id="room-code" class="room-input" maxlength="5" placeholder="CODE" aria-label="Room code" />
+                  <button type="button" class="room-button" id="room-join">Join</button>
+                </div>
+                <p class="room-status" id="room-status">Solo vs AI by default. Host or join a room to see friends on campus (needs internet).</p>
+              </div>
+              <p class="simple-menu-foot">WASD to move · Shift to sprint · Space to jump · E off a scooter</p>
+            </section>
           </div>
-          <p class="room-status" id="room-status">Solo vs AI by default. Host or join a room to see friends on campus (needs internet).</p>
-          <p class="simple-menu-foot">WASD to move · Shift to sprint · Walk into things to pick them up</p>
         </div>
       </section>
 
       <section class="game-screen hidden" id="game-screen">
         <div class="game-mount" id="game-mount"></div>
         <div class="hud-top">
-          <div class="hud-brand"><span class="brand-mark">T</span><div><b>TRINE: THE CHRISTMAS HEIST</b><small>SOLO TRAINING · CAMPUS MAP</small></div></div>
-          <div class="objective-card"><small>PRIMARY OBJECTIVE</small><strong id="objective-title">FIND THE HIDDEN TREE</strong><span id="objective-detail">Search the campus for the tree.</span></div>
+          <div class="hud-brand"><span class="brand-mark">T</span><div><b>TRINE: THE CHRISTMAS HEIST</b><small>CAMPUS</small></div></div>
+          <div class="objective-card"><small>PRIMARY OBJECTIVE</small><strong id="objective-title">FIND THE HIDDEN TREE</strong><span class="objective-detail-row"><span class="objective-arrow" id="objective-arrow" aria-hidden="true">&#10148;</span><span id="objective-detail">Search the campus for the tree.</span></span></div>
           <div class="timer-card"><small>TIME REMAINING</small><strong id="timer">08:00</strong><span id="radar-status">RADAR IN 10s</span></div>
         </div>
 
@@ -51,15 +97,15 @@ export function mountApp(root) {
 
         <div class="touch-controls" id="touch-controls">
           <div class="virtual-stick" id="virtual-stick"><div class="stick-knob" id="virtual-stick-knob"></div></div>
-          <div class="touch-action-stack"><button id="touch-sprint" class="touch-button sprint-button">RUN</button><button id="touch-crouch" class="touch-button">CROUCH</button></div>
-          <div class="touch-main-actions"><button id="touch-jump" class="touch-button">JUMP</button><button id="touch-interact" class="touch-button touch-interact">INTERACT</button><button id="touch-ability" class="touch-button touch-power">KISKO</button><button id="touch-cycle" class="touch-button">SWITCH</button></div>
+          <div class="touch-action-stack"><button type="button" id="touch-sprint" class="touch-button sprint-button">RUN</button><button type="button" id="touch-crouch" class="touch-button">CROUCH</button></div>
+          <div class="touch-main-actions"><button type="button" id="touch-jump" class="touch-button">JUMP</button><button type="button" id="touch-interact" class="touch-button touch-interact">INTERACT</button><button type="button" id="touch-ability" class="touch-button touch-power">KISKO</button><button type="button" id="touch-cycle" class="touch-button">SWITCH</button></div>
         </div>
 
         <div class="crosshair hidden" id="crosshair" aria-hidden="true">+</div>
         <div class="scooter-pill hidden" id="scooter-pill"><span>SCOOTER</span><div class="scooter-track"><i id="scooter-fill"></i></div><b id="scooter-battery">60s</b></div>
         <div class="detection-pill" id="detection-pill"><span id="detection-eye">◉</span><div class="detection-track"><i id="detection-fill"></i></div><b id="detection-label">Hidden</b></div>
         <div class="toast" id="toast" role="status" aria-live="polite"></div>
-        <button class="quit-button" id="quit-game">EXIT TRAINING</button>
+        <button class="quit-button" id="quit-game">EXIT</button>
         <div class="result-overlay hidden" id="result-overlay"><div class="result-card"><p class="eyebrow" id="result-eyebrow">MISSION COMPLETE</p><h2 id="result-title">THE TREE<br><em>IS HOME.</em></h2><p id="result-copy">You delivered the Christmas tree to the James University Center.</p><div class="result-actions"><button class="button button-primary" id="restart-game">PLAY AGAIN</button><button class="button button-ghost" id="return-menu">MAIN MENU</button></div></div></div>
       </section>
 
@@ -93,21 +139,47 @@ export function mountApp(root) {
 
   let selectedCharacter = 'heister';
   const characterRow = root.querySelector('#character-row');
+  const stage = root.querySelector('#character-stage');
+  const preview = createMenuPreview(root.querySelector('#character-preview'), menu);
+  if (!preview) stage.classList.add('stage-no-webgl');
+  root.querySelector('#character-count').textContent = `${CHARACTERS.length} on the roster`;
+  const chips = new Map();
+  function selectCharacter(character, { scroll = false } = {}) {
+    selectedCharacter = character.id;
+    preloadHumanModels(character.id);
+    for (const [id, chip] of chips) {
+      const active = id === character.id;
+      chip.classList.toggle('character-chip-active', active);
+      chip.setAttribute('aria-pressed', String(active));
+      chip.setAttribute('aria-selected', String(active));
+      if (active && scroll) chip.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+    }
+    stage.style.setProperty('--accent', character.accent || '#e8c766');
+    root.querySelector('#stage-name').textContent = character.name;
+    root.querySelector('#stage-tag').textContent = character.tag;
+    root.querySelector('#stage-tagline').textContent = character.tagline || '';
+    root.querySelector('#stage-fallback').textContent = character.name.replace(/^The /, '').charAt(0);
+    preview?.setCharacter(character.id, character.accent);
+  }
   for (const character of CHARACTERS) {
     const chip = document.createElement('button');
     chip.type = 'button';
-    chip.className = `character-chip${character.id === selectedCharacter ? ' character-chip-active' : ''}`;
-    chip.setAttribute('aria-pressed', String(character.id === selectedCharacter));
-    chip.innerHTML = `<strong>${character.name}</strong><small>${character.tag}</small>`;
-    chip.addEventListener('click', () => {
-      selectedCharacter = character.id;
-      preloadHumanModels(character.id);
-      characterRow.querySelectorAll('.character-chip').forEach((el) => { el.classList.remove('character-chip-active'); el.setAttribute('aria-pressed', 'false'); });
-      chip.classList.add('character-chip-active');
-      chip.setAttribute('aria-pressed', 'true');
-    });
+    chip.className = 'character-chip';
+    chip.setAttribute('role', 'option');
+    chip.style.setProperty('--accent', character.accent || '#e8c766');
+    chip.innerHTML = `<span class="character-avatar" aria-hidden="true">${character.name.replace(/^The /, '').charAt(0)}</span><span class="character-chip-text"><strong>${character.name}</strong><small>${character.tag}</small></span>`;
+    chip.addEventListener('click', () => selectCharacter(character));
+    chips.set(character.id, chip);
     characterRow.append(chip);
   }
+  const stepCharacter = (step) => {
+    const index = CHARACTERS.findIndex((c) => c.id === selectedCharacter);
+    const next = CHARACTERS[(index + step + CHARACTERS.length) % CHARACTERS.length];
+    selectCharacter(next, { scroll: true });
+  };
+  root.querySelector('#stage-prev').addEventListener('click', () => stepCharacter(-1));
+  root.querySelector('#stage-next').addEventListener('click', () => stepCharacter(1));
+  selectCharacter(CHARACTERS.find((c) => c.id === selectedCharacter) || CHARACTERS[0]);
   // Start fetching the human models now, while the menu is up.
   if ('requestIdleCallback' in window) window.requestIdleCallback(() => preloadHumanModels(), { timeout: 2500 });
   else window.setTimeout(() => preloadHumanModels(), 600);
@@ -116,7 +188,7 @@ export function mountApp(root) {
     card.className = `mode-card ${index === 0 ? 'mode-card-active' : ''}`;
     card.type = 'button';
     card.setAttribute('aria-label', `Play ${mode.name}: ${mode.summary}`);
-    card.innerHTML = `<strong>${mode.name}</strong><span class="mode-summary">${mode.summary}</span><span class="mode-play">Play</span>`;
+    card.innerHTML = `<span class="mode-icon" aria-hidden="true"><svg viewBox="0 0 24 24">${MODE_ICONS[mode.id] || ''}</svg></span><span class="mode-text"><strong>${mode.name}</strong><span class="mode-summary">${mode.summary}</span></span><span class="mode-play">Play</span>`;
     card.addEventListener('click', () => handlers.start?.(mode.id, selectedCharacter));
     modeGrid.append(card);
   }
@@ -202,9 +274,11 @@ export function mountApp(root) {
   const hud = {};
   for (const id of ['timer','objective-title','objective-detail','radar-status','map-radar',
     'kisko-count','kisko-name','kisko-copy','shield-status','stamina-value','stamina-fill',
-    'crosshair','detection-pill','detection-fill','detection-label','result-overlay','scooter-pill','scooter-fill','scooter-battery']) {
+    'crosshair','objective-arrow','detection-pill','detection-fill','detection-label','result-overlay','scooter-pill','scooter-fill','scooter-battery']) {
     hud[id] = root.querySelector(`#${id}`);
   }
+  const mapCard = root.querySelector('.map-card');
+  mapCard?.addEventListener('click', () => mapCard.classList.toggle('map-expanded'));
   document.addEventListener('trine-mode-info', (event) => handlers.modeInfo?.(event.detail));
 
   return {
@@ -232,6 +306,10 @@ export function mountApp(root) {
       hud.timer.textContent = formatTime(state.time);
       hud['objective-title'].textContent = state.objective;
       hud['objective-detail'].textContent = state.objectiveDetail;
+      // Arrow points toward the objective relative to where the camera faces.
+      if (hud['objective-arrow'] && Number.isFinite(state.objectiveBearing)) {
+        hud['objective-arrow'].style.transform = `rotate(${Math.round(state.objectiveBearing * 180 / Math.PI - 90)}deg)`;
+      }
       hud['radar-status'].textContent = state.radarActive ? `PULSE ACTIVE · ${state.radarLeft}s` : `RADAR IN ${state.radarNext}s`;
       hud['map-radar'].textContent = state.radarActive ? 'SIGNALS LIVE' : 'STANDBY';
       hud['kisko-count'].textContent = `${state.kiskoCount} / 2`;

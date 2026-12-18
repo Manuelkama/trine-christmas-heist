@@ -2,8 +2,40 @@
 
 A browser-based 3D stealth and objective game set in a stylized interpretation of Trine University's Angola campus.
 
-**Current build:** `0.27.0` — map-verification pass against the five
-2026-12-17 audits (see `docs/CAMPUS_RECONSTRUCTION.md` and the included audit scripts).
+**Current build:** `0.29.0` — main menu redesign (characters left with a
+live 3D stage, modes right, Apple Liquid Glass UI).
+
+## v0.29.0 — main menu redesign
+
+- Desktop: two glass panels — LEFT character selection with a live 3D
+  stage (real in-game model, idle animation, slow turntable, drag to
+  spin with inertia, accent ring/name/tagline per character, prev/next
+  arrows) over a 4x2 character card grid; RIGHT mode cards with icons,
+  one-line summaries and Play pills, room host/join card, controls hint.
+- Apple UI throughout: SF font stack, Liquid Glass blur+saturate,
+  squircle radii, specular edges, soft shadows, springy hover/selection
+  transitions, animated aurora backdrop + menu snowfall, gold/navy.
+- Portrait phones: stacked — stage, horizontal snap-scrolling character
+  row, mode cards (summaries kept), room card; safe-area insets, radio
+  pill clear of content. Reduced-motion/transparency respected.
+- Preview pauses while in-game/hidden tab; WebGL failure falls back to a
+  stylised initial-letter stage. All 8 characters / 7 modes / room codes
+  / menu radio unchanged.
+
+## v0.28.0 — mobile experience
+
+- Portrait phones: objective + timer top bar only (brand hidden),
+  104px minimap (tap to expand), Kisko collapsed to count/status,
+  small detection pill, stamina hidden, mini radio bottom-left,
+  compact joystick/button cluster with safe-area insets, small EXIT.
+- Touch: action buttons fire on pointerdown (were click = release,
+  swallowed during multi-touch); each button tracks its own pointer,
+  so joystick + RUN + JUMP + camera drag work simultaneously;
+  crouch shows toggled state; sprint releases on cancel/blur.
+- "EXIT TRAINING" renamed EXIT; objective guidance is a live arrow
+  in the objective card (relative to camera) + "follow the arrow"
+  copy; minimap goal label matches the mode (TREE/DELIVER/WINDOW/...).
+- Tests: `src/game/__tests__/input.test.js` simulates multi-touch.
 
 ## v0.27.0 — map verification
 

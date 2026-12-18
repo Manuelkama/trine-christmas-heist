@@ -1056,7 +1056,12 @@ export class Game {
     ctx.beginPath(); ctx.arc(tx, ty, 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     ctx.fillStyle = '#22303c';
     ctx.font = '700 17px -apple-system, Arial, sans-serif';
-    ctx.fillText(this.isCarrying ? 'DELIVER' : 'TREE', tx, ty - 18);
+    const goalLabel = this.mode === 'window-panic' ? 'WINDOW'
+      : this.mode === 'hide-seek' ? 'STUDENT'
+      : this.mode === 'infection' || this.mode === 'team-tag' ? 'TARGET'
+      : this.mode === 'traitor' ? 'TASK'
+      : this.isCarrying ? 'DELIVER' : this.mode === 'artifact' ? 'ARTIFACT' : 'TREE';
+    ctx.fillText(goalLabel, tx, ty - 18);
     const dist = Math.round(Math.hypot(target.x - px, target.z - pz));
     ctx.font = '600 15px -apple-system, Arial, sans-serif';
     ctx.fillText(`${dist} m`, tx, ty + 30);
@@ -1497,15 +1502,15 @@ export class Game {
     const target = this.modeTarget();
     const dist = Math.round(Math.hypot(target.x - p.x, target.z - p.z));
     switch (this.mode) {
-      case 'hide-seek': return { title: 'FIND THE STUDENTS', detail: `${this.modeScore} / ${this.modeGoal} found · nearest ${dist} m` };
-      case 'infection': return { title: 'TAG EVERYONE', detail: `${this.modeScore} / ${this.modeGoal} infected · nearest ${dist} m` };
-      case 'artifact': return { title: this.isCarrying ? 'EXTRACT THE ARTIFACT' : 'GRAB THE ARTIFACT', detail: `${dist} m — follow the golden beam` };
-      case 'traitor': return { title: 'FINISH THE TASKS', detail: `${this.modeScore} / ${this.modeGoal} tasks · next ${dist} m · dodge the traitor` };
-      case 'team-tag': return { title: 'TAG THE OPPONENTS', detail: `${this.modeScore} / ${this.modeGoal} tags · nearest ${dist} m` };
-      case 'window-panic': return { title: 'SHATTER THE WINDOWS', detail: `${this.modeScore} / ${this.modeGoal} destroyed · nearest ${dist} m · click or F to shoot` };
+      case 'hide-seek': return { title: 'FIND THE STUDENTS', detail: `${this.modeScore} / ${this.modeGoal} found · nearest ${dist} m — follow the arrow` };
+      case 'infection': return { title: 'TAG EVERYONE', detail: `${this.modeScore} / ${this.modeGoal} infected · nearest ${dist} m — follow the arrow` };
+      case 'artifact': return { title: this.isCarrying ? 'EXTRACT THE ARTIFACT' : 'GRAB THE ARTIFACT', detail: `${dist} m — follow the arrow` };
+      case 'traitor': return { title: 'FINISH THE TASKS', detail: `${this.modeScore} / ${this.modeGoal} tasks · next ${dist} m — follow the arrow · dodge the traitor` };
+      case 'team-tag': return { title: 'TAG THE OPPONENTS', detail: `${this.modeScore} / ${this.modeGoal} tags · nearest ${dist} m — follow the arrow` };
+      case 'window-panic': return { title: 'SHATTER THE WINDOWS', detail: `${this.modeScore} / ${this.modeGoal} destroyed · nearest ${dist} m — follow the arrow · tap or F to shoot` };
       default: return {
         title: this.completed ? 'TREE DELIVERED' : this.isCarrying ? 'DELIVER THE TREE' : 'FIND THE HIDDEN TREE',
-        detail: this.completed ? 'Mission complete' : `${dist} m — follow the golden beam`,
+        detail: this.completed ? 'Mission complete' : `${dist} m — follow the arrow`,
       };
     }
   }
@@ -1864,6 +1869,9 @@ export class Game {
       objective: this.modeObjective().title,
       objectiveDetail: this.modeObjective().detail,
       distance,
+      // Bearing to objective relative to camera facing (0 = straight ahead).
+      objectiveBearing: Math.atan2(target.x - this.playerGroup.position.x,
+        -(target.z - this.playerGroup.position.z)) - this.cameraYaw,
       carrying: this.isCarrying,
       radarActive: this.radarRemaining > 0,
       radarNext: Math.max(0, Math.ceil(GAME_CONFIG.radarIntervalSeconds - this.radarClock)),

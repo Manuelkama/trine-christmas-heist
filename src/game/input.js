@@ -36,7 +36,7 @@ export class InputController {
       this.dragPointerId = event.pointerId;
       this.dragging = true;
       this.lastPointer = { x: event.clientX, y: event.clientY, pointerType: event.pointerType };
-      if (this.canvas.setPointerCapture && event.pointerType === 'mouse') {
+      if (this.canvas.setPointerCapture) {
         try { this.canvas.setPointerCapture(event.pointerId); } catch { /* Browser may reject capture after focus changes. */ }
       }
     };
@@ -60,8 +60,12 @@ export class InputController {
     this.onBlur = () => {
       this.keys.clear();
       this.sprintButton = false;
+      this.sprintPointers?.clear();
+      this.joystickPointer = null;
+      this.joystick = { x: 0, y: 0 };
       this.dragging = false;
       this.lastPointer = null;
+      for (const el of Object.values(this.controls)) el?.classList?.remove?.('touch-pressed');
     };
     window.addEventListener('blur', this.onBlur);
     window.addEventListener('pointercancel', this.onPointerUp);
@@ -100,8 +104,10 @@ export class InputController {
       };
       this.listenControl(stick, 'pointerdown', (event) => {
         event.preventDefault();
+        event.stopPropagation?.();
+        if (this.joystickPointer !== null) return; // first finger owns the stick
         this.joystickPointer = event.pointerId;
-        stick.setPointerCapture(event.pointerId);
+        try { stick.setPointerCapture(event.pointerId); } catch { /* capture is best-effort */ }
         updateStick(event);
       });
       this.listenControl(stick, 'pointermove', (event) => {
@@ -117,14 +123,41 @@ export class InputController {
       this.listenControl(stick, 'pointercancel', reset);
     }
 
-    this.listenControl(this.controls.sprint, 'pointerdown', (event) => { event.preventDefault(); this.sprintButton = true; });
-    this.listenControl(this.controls.sprint, 'pointerup', () => { this.sprintButton = false; });
-    this.listenControl(this.controls.sprint, 'pointercancel', () => { this.sprintButton = false; });
-    this.listenControl(this.controls.crouch, 'click', () => { this.crouchToggle = !this.crouchToggle; });
-    this.listenControl(this.controls.jump, 'click', () => { this.jumpRequested = true; });
-    this.listenControl(this.controls.interact, 'click', () => { this.interactRequested = true; });
-    this.listenControl(this.controls.ability, 'click', () => { this.abilityRequested = true; });
-    this.listenControl(this.controls.cycle, 'click', () => { this.cyclePowerRequested = true; });
+    // Action buttons fire on pointerdown, not click: click only fires on
+    // release over the same element, so with the joystick held by another
+    // finger (or the thumb sliding slightly) taps were swallowed. Each
+    // button tracks its own pointerId, so multi-touch combinations
+    // (stick + RUN + JUMP + camera drag) all register at once.
+    this.sprintPointers = new Set();
+    const press = (element, onPress, onRelease) => {
+      if (!element) return;
+      this.listenControl(element, 'pointerdown', (event) => {
+        event.preventDefault();
+        event.stopPropagation?.();
+        try { element.setPointerCapture(event.pointerId); } catch { /* best-effort */ }
+        element.classList?.add?.('touch-pressed');
+        onPress(event);
+      });
+      const release = (event) => {
+        element.classList?.remove?.('touch-pressed');
+        onRelease?.(event);
+      };
+      this.listenControl(element, 'pointerup', release);
+      this.listenControl(element, 'pointercancel', release);
+      this.listenControl(element, 'contextmenu', (event) => event.preventDefault());
+    };
+    press(this.controls.sprint,
+      (event) => { this.sprintPointers.add(event.pointerId); this.sprintButton = true; },
+      (event) => { this.sprintPointers.delete(event.pointerId); this.sprintButton = this.sprintPointers.size > 0; });
+    press(this.controls.crouch, () => {
+      this.crouchToggle = !this.crouchToggle;
+      this.controls.crouch.classList?.toggle?.('touch-toggled', this.crouchToggle);
+      this.controls.crouch.setAttribute?.('aria-pressed', String(this.crouchToggle));
+    });
+    press(this.controls.jump, () => { this.jumpRequested = true; });
+    press(this.controls.interact, () => { this.interactRequested = true; });
+    press(this.controls.ability, () => { this.abilityRequested = true; });
+    press(this.controls.cycle, () => { this.cyclePowerRequested = true; });
   }
 
   consumeActions() {

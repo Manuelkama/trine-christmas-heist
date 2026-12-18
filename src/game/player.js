@@ -13,6 +13,8 @@ export const CHARACTERS = CHARACTER_INFO.map((info) => ({
   id: info.id,
   name: info.name,
   tag: info.subtitle,
+  tagline: info.tagline,
+  accent: info.accent,
 }));
 
 // Distinct Mixamo humans per character (James, Adam, Remy, Elizabeth,
