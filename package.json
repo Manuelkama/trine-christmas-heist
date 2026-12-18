@@ -1,7 +1,7 @@
 {
   "name": "trine-christmas-heist",
   "private": true,
-  "version": "0.30.0",
+  "version": "0.34.0",
   "type": "module",
   "description": "A browser-based 3D campus stealth game prototype using a satellite-reference-based Trine Angola campus reconstruction.",
   "scripts": {

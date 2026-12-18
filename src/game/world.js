@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KENNEY_CARS, KENNEY_COLORMAP } from './kenney-cars.js';
-import { BUILDINGS, CAMPUS_LOCATIONS, CAMPUS_ROADS, DELIVERY_POINT, ENTRY_SIGN_POSITION, GAME_CONFIG, PARKING_AREAS } from './config.js';
+import { BUILDINGS, CAMPUS_LOCATIONS, CAMPUS_ROADS, DELIVERY_POINT, ENTRY_SIGN_POSITION, GAME_CONFIG, PARKING_AREAS, PLAYER_START, SHRINE_POSITIONS, SIGNAL_POSITIONS, TREE_SPAWNS } from './config.js';
 import { CAMPUS_TREES, CAMPUS_LAND, CAMPUS_FEATURES, CAMPUS_ELEVATION } from './campus-data.js';
 // Real terrain height (metres, relative to spawn) from the USGS NED grid.
 export function heightAt(x, z) {
@@ -23,6 +23,20 @@ let ENTRANCES = [];
 let LAMP_POSITIONS = [];
 let BANNER_LAMP_KEYS = new Set();
 let CROSSINGS = [];
+let HEDGE_SEGMENTS = [];
+// Gameplay points no solid prop may block: the delivery ring stays fully
+// clear (crossing bollards used to stand inside it), shrines/tree spawns/
+// signals/player start keep a reachable clearing around them.
+const GAMEPLAY_CLEAR = [
+  { ...DELIVERY_POINT, r: 6.5 },
+  { ...PLAYER_START, r: 3.5 },
+  ...TREE_SPAWNS.map((p) => ({ ...p, r: 3.5 })),
+  ...SHRINE_POSITIONS.map((p) => ({ ...p, r: 3.5 })),
+  ...SIGNAL_POSITIONS.map((p) => ({ ...p, r: 3.5 })),
+];
+const clearOfGameplay = (x, z, extra = 0) => GAMEPLAY_CLEAR.every(
+  (p) => Math.hypot(x - p.x, z - p.z) > p.r + extra,
+);
 const tag = (object, kind) => { object.userData.kind = kind; return object; };
 // Terrain min/max sampled along a polyline of [x, z] points.
 function terrainRange(points) {
@@ -1265,7 +1279,12 @@ function addStreetSigns(scene) {
   // never inside a building (the old hardcoded Thunder Avenue pole stood
   // 2.72 m inside the road edge with a collider in the carriageway).
   const signAt = (name, x, z, angle) => {
+    // Never on a carriageway/path, in a building, on parking asphalt or
+    // inside a parking stall (the McKinley pole stood in a stall head,
+    // 2.4 m from a parked car).
     if (inAnyBuilding(x, z) || roadEdgeDistance(x, z) < 0.2) return false;
+    if (inLandKind(x, z, 'parking') || inLandKind(x, z, 'water')) return false;
+    if (parkingSpots(null, 1).some(([sx, sz]) => Math.hypot(sx - x, sz - z) < 2.6)) return false;
     const group = new THREE.Group();
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 3.4, 7), mat('#5c666b', { metalness: 0.5, roughness: 0.5 }));
     pole.position.y = 1.7;
@@ -1310,10 +1329,12 @@ function addStreetSigns(scene) {
     return null;
   };
   const tryOffsetSign = (name, pt) => {
-    for (const side of [1, -1]) {
-      const ox = Math.cos(pt.angle) * (pt.width / 2 + 1.6) * side;
-      const oz = -Math.sin(pt.angle) * (pt.width / 2 + 1.6) * side;
-      if (signAt(name, pt.x + ox, pt.z + oz, pt.angle + Math.PI / 2)) return true;
+    for (const extra of [1.6, 2.6, 3.8, 5.2]) {
+      for (const side of [1, -1]) {
+        const ox = Math.cos(pt.angle) * (pt.width / 2 + extra) * side;
+        const oz = -Math.sin(pt.angle) * (pt.width / 2 + extra) * side;
+        if (signAt(name, pt.x + ox, pt.z + oz, pt.angle + Math.PI / 2)) return true;
+      }
     }
     return false;
   };
@@ -1325,7 +1346,18 @@ function addStreetSigns(scene) {
       .filter((entry) => entry.mid)
       .sort((a, b) => b.mid.total - a.mid.total);
     if (!ranked.length) continue;
-    tryOffsetSign(name, ranked[0].mid);
+    // Midpoint first, then other arc points / ways, so a street whose
+    // midpoint verge is all parking (Elliot Drive) still gets a sign.
+    let signed = tryOffsetSign(name, ranked[0].mid);
+    if (!signed) {
+      for (const entry of ranked) {
+        for (const t of [0.25, 0.75, 0.1, 0.9]) {
+          const pt = arcPoint(entry.road, t);
+          if (pt && tryOffsetSign(name, pt)) { signed = true; break; }
+        }
+        if (signed) break;
+      }
+    }
     // Repeat signs on long roads (one per ~300 m of the longest way).
     const longest = ranked[0];
     if (longest.mid.total > 420) {
@@ -1391,6 +1423,13 @@ function addLotSigns(scene) {
           if (roadEdgeDistance(x, z) < 0.4) continue;
           if ((PLACEMENT ? PLACEMENT.cars : []).some(
             ([qx, qz]) => Math.hypot(qx - x, qz - z) < 2.4,
+          )) continue;
+          // Not inside a stall (a car would park into the pole) and not
+          // on top of another lot's sign (Lot 23 and Lot 25 chose the
+          // identical spot and overlapped exactly).
+          if (parkingSpots(null, 1).some(([sx, sz]) => Math.hypot(sx - x, sz - z) < 2.8)) continue;
+          if ((PLACEMENT ? PLACEMENT.lotSigns : []).some(
+            ([, qx, qz]) => Math.hypot(qx - x, qz - z) < 2.6,
           )) continue;
           const score = streetDistance(x, z) + Math.hypot(x - lot.x, z - lot.z) * 0.5;
           if (!best || score < best.score) best = { x, z, score };
@@ -1968,11 +2007,15 @@ function addCars(scene) {
 
 // Kenney Car Kit fleet (CC0): real vehicle models instanced into the
 // actual parking stalls, replacing the procedural cars.
+// Fleet mix a campus lot actually holds: mostly student/staff cars, a few
+// vans/trucks/delivery vehicles, rare taxi/police. No race cars, fire
+// trucks, ambulances or garbage trucks parked at random in student lots
+// (the hero showcase cars cover the exotic end), and tractors only by
+// the MTI/golf maintenance side, not in every south-west lot.
 const KENNEY_WEIGHTS = [
-  ['sedan', 18], ['suv', 16], ['hatchback-sports', 10], ['sedan-sports', 8],
-  ['suv-luxury', 7], ['van', 7], ['truck', 8], ['delivery', 5], ['taxi', 3],
-  ['police', 3], ['race', 2], ['tractor', 2], ['ambulance', 1],
-  ['firetruck', 1], ['garbage-truck', 1],
+  ['sedan', 24], ['suv', 22], ['hatchback-sports', 12], ['sedan-sports', 9],
+  ['suv-luxury', 9], ['van', 8], ['truck', 9], ['delivery', 3], ['taxi', 1],
+  ['police', 1],
 ];
 // Per-model detail anchors measured from the GLB bounding boxes after the
 // fleet scale (1.25, 1.15, 1.75); front is +z (wheel-front parts sit at +z).
@@ -2006,12 +2049,19 @@ function addKenneyFleet(scene) {
   for (const [x, z, angle] of spots) {
     let roll = rand() * totalWeight;
     let name = 'sedan';
-    if (x < -180 && z > 0 && rand() < 0.16) name = 'tractor';
+    if (x < -300 && rand() < 0.07) name = 'tractor';
     else {
       for (const [model, weight] of KENNEY_WEIGHTS) { roll -= weight; if (roll <= 0) { name = model; break; } }
     }
     const heading = angle; // exactly aligned with stall lines
-    const cx = x; const cz = z; // centred in stall
+    // Long vehicles (delivery van rear at -2.85 m in a 5 m stall) used
+    // to poke through the stall head into the row/grass behind; nudge
+    // them toward the aisle so the rear stays inside the stall and the
+    // nose overhangs the aisle instead, like a real long vehicle.
+    const rearZ = KENNEY_DETAIL[name] ? KENNEY_DETAIL[name][6] : -2.3;
+    const shift = Math.min(0.6, Math.max(0, -2.35 - rearZ));
+    const cx = x + Math.sin(heading) * shift;
+    const cz = z + Math.cos(heading) * shift;
     if (PLACEMENT) PLACEMENT.cars.push([cx, cz, heading, name]);
     for (const s of [-1.6, 0, 1.6]) addCollider(cx + Math.sin(heading) * s, cz + Math.cos(heading) * s, 1.3);
     if (!assignments.has(name)) assignments.set(name, []);
@@ -2183,11 +2233,12 @@ function addLampsAndBanners(scene) {
       for (let d = 16 - carry; d < segLen; d += 34) {
         const t = d / segLen;
         const angle = Math.atan2(bx - ax, bz - az);
-        const side = (positions.length % 2 ? 1 : -1) * (road.width / 2 + 1.4);
+        const sideSign = positions.length % 2 ? 1 : -1;
+        const side = sideSign * (road.width / 2 + 1.4);
         positions.push([
           ax + (bx - ax) * t + Math.cos(angle) * side,
           az + (bz - az) * t - Math.sin(angle) * side,
-          angle, road.name,
+          angle, road.name, sideSign,
         ]);
       }
       carry = (carry + segLen) % 34;
@@ -2196,6 +2247,9 @@ function addLampsAndBanners(scene) {
   const kept = [];
   for (const p of positions) {
     if (inAnyBuilding(p[0], p[1]) || roadEdgeDistance(p[0], p[1]) < 0.25) continue;
+    // A verge pole may sit on lot-edge asphalt, but never inside a
+    // parking stall where a car would park into it.
+    if (parkingSpots(null, 1).some(([sx, sz]) => Math.hypot(sx - p[0], sz - p[1]) < 2.6)) continue;
     if (kept.some(([x, z]) => Math.hypot(x - p[0], z - p[1]) < 18)) continue;
     kept.push(p);
   }
@@ -2247,9 +2301,12 @@ function addLampsAndBanners(scene) {
   }
   BANNER_LAMP_KEYS = new Set(bannerLamps.map(([x, z]) => `${x.toFixed(1)},${z.toFixed(1)}`));
   if (PLACEMENT) PLACEMENT.banners = bannerLamps.map(([x, z, , name]) => [name, x, z]);
-  for (const [x, z, angle] of bannerLamps) {
+  for (const [x, z, angle, , sideSign] of bannerLamps) {
     const lampGroup = new THREE.Group();
-    const perpX = Math.cos(angle); const perpZ = -Math.sin(angle);
+    // Bracket/banner/wreath hang toward the road on every lamp; the old
+    // fixed +perp offset hung them over the grass behind half the poles.
+    const perpX = Math.cos(angle) * -(sideSign || 1);
+    const perpZ = -Math.sin(angle) * -(sideSign || 1);
     const bracket = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.07, 0.07),
       mat('#28343a', { metalness: 0.45, roughness: 0.6 }));
     bracket.position.set(perpX * 0.28, 5.95, perpZ * 0.28);
@@ -2552,8 +2609,11 @@ function addMapFeatures(scene) {
       brickMat, 0.035, 0, 'allee');
     const flagColors = ['#16294d', '#e8c766', '#ffffff'];
     flagColors.forEach((color, i) => {
-      const x = fountain.x - 13 + i * 6.5;
+      // Row west of the quad brick walk (x ~389): each pole steps west
+      // until it stands clear of the walk surface.
+      let x = fountain.x - 16.5 + i * 6.5;
       const z = fountain.z - 9;
+      while (roadEdgeDistance(x, z) < 0.8 && x > fountain.x - 30) x -= 1.5;
       const flagGroup = new THREE.Group();
       const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.13, 11.6, 7),
         mat('#8b979c', { metalness: 0.5, roughness: 0.45 }));
@@ -2793,8 +2853,10 @@ function addLandmarks(scene) {
       leg.position.set(uc.x + tx, heightAt(uc.x + tx, uc.z + tz) + 0.42, uc.z + tz);
       leg.userData.noDrape = true; scene.add(leg);
     }
-    if (roadEdgeDistance(uc.x - 34, uc.z + 38) > 1) addTree(scene, uc.x - 34, uc.z + 38, 2.1, true);
-    if (roadEdgeDistance(uc.x + 38, uc.z + 38) > 1) addTree(scene, uc.x + 38, uc.z + 38, 1.9, true);
+    // Foliage cone radius is ~1.25x scale from 0.5x scale up, so the
+    // trunk must clear paths/roads by more than the cone radius.
+    if (roadEdgeDistance(uc.x - 34, uc.z + 38) > 2.8) addTree(scene, uc.x - 34, uc.z + 38, 2.1, true);
+    if (roadEdgeDistance(uc.x + 38, uc.z + 38) > 2.6) addTree(scene, uc.x + 38, uc.z + 38, 1.9, true);
   }
 
   // T. Furth Center neoclassical portico: 4 cream columns, pediment, steps,
@@ -3097,8 +3159,18 @@ function addLandmarks(scene) {
       jet.position.set(feature.x, fgy + 2.8, feature.z);
       jet.userData.noDrape = true; tag(jet, 'fountainJet');
       scene.add(jet);
-      addTree(scene, feature.x - 16, feature.z + 12, 2.0, true);
-      addTree(scene, feature.x + 16, feature.z + 12, 1.8, true);
+      // West tree's cone used to overhang the quad walk at head height
+      // (trunk 0.53 m from the path edge, cone radius ~2.5 m): step
+      // outward until the whole cone clears paths/roads/buildings.
+      for (const [sign, scale] of [[-1, 2.0], [1, 1.8]]) {
+        for (const dist of [16, 19, 22, 25]) {
+          const tx = feature.x + sign * dist; const tz = feature.z + 12;
+          if (roadEdgeDistance(tx, tz) > scale * 1.35 && !inAnyBuilding(tx, tz)) {
+            addTree(scene, tx, tz, scale, true);
+            break;
+          }
+        }
+      }
     }
     if (feature.kind === 'water_tower') {
       const tower = new THREE.Group();
@@ -3140,8 +3212,9 @@ function addLandmarks(scene) {
         });
       };
       const angolaMat = lettering('ANGOLA');
+      const trineMat = lettering('TRINE');
       for (const [matWord, x, z, rotY] of [
-        [angolaMat, 0, 8.35, 0], [angolaMat, 8.35, 0, Math.PI / 2],
+        [trineMat, 0, 8.35, 0], [trineMat, 8.35, 0, Math.PI / 2],
         [angolaMat, 0, -8.35, Math.PI], [angolaMat, -8.35, 0, -Math.PI / 2],
       ]) {
         const sign = new THREE.Mesh(new THREE.PlaneGeometry(13, 3.25), matWord);
@@ -3157,15 +3230,30 @@ function addLandmarks(scene) {
       tag(tower, 'waterTower');
       scene.add(tower);
       // Separate white T tower southeast of the quad (was conflated with
-      // the ANGOLA tower into one tank carrying both names).
+      // the ANGOLA tower into one tank carrying both names). The clone
+      // must not keep the main tower's lettering planes, and the old
+      // spot (462, -52) centred the tower in Park Avenue: step south
+      // until all four legs stand clear of the carriageway.
       const tTower = tower.clone();
+      tTower.children = tTower.children.filter(
+        (child) => child.geometry?.type !== 'PlaneGeometry',
+      );
       tTower.scale.setScalar(0.82);
-      tTower.position.set(462, heightAt(462, -52) - 0.05, -52);
+      let tX = 462; let tZ = -52;
+      for (let dz = 0; dz <= 40; dz += 2) {
+        const tx = 462; const tz = -52 + dz;
+        const legsClear = [[-4.3, -4.3], [4.3, -4.3], [-4.3, 4.3], [4.3, 4.3]]
+          .every(([dx, dzz]) => roadEdgeDistance(tx + dx, tz + dzz) > 0.6
+            && !inAnyBuilding(tx + dx, tz + dzz)
+            && !inLandKind(tx + dx, tz + dzz, 'parking'));
+        if (legsClear && roadEdgeDistance(tx, tz) > 5) { tX = tx; tZ = tz; break; }
+      }
+      tTower.position.set(tX, heightAt(tX, tZ) - 0.05, tZ);
       tag(tTower, 'waterTowerT');
       scene.add(tTower);
-      addCollider(462, -52, 6);
+      addCollider(tX, tZ, 5);
       const tSign = makeLabel('T', '#16294d', 16);
-      tSign.position.set(462, heightAt(462, -52) + 33, -44);
+      tSign.position.set(tX, heightAt(tX, tZ) + 33, tZ + 7);
       scene.add(tSign);
     }
   }
@@ -3193,6 +3281,12 @@ function addLandmarks(scene) {
         const px = hx + Math.sin(angle) * hedgeLen * s;
         const pz = hz + Math.cos(angle) * hedgeLen * s;
         if (inAnyBuilding(px, pz) || roadEdgeDistance(px, pz) < 1.2) hedgeClear = false;
+        // Not across parking asphalt / pitches, not blocking a door
+        // approach or a gameplay clearing.
+        if (inLandKind(px, pz, 'parking') || inLandKind(px, pz, 'pitch')
+          || inLandKind(px, pz, 'stadium') || inLandKind(px, pz, 'water')) hedgeClear = false;
+        if (!clearOfGameplay(px, pz)) hedgeClear = false;
+        if (ENTRANCES.some((e) => Math.hypot(e.x + e.outX * 4 - px, e.z + e.outZ * 4 - pz) < 3)) hedgeClear = false;
       }
       if (!hedgeClear) continue;
       const hedgeRange = terrainRange([
@@ -3224,6 +3318,7 @@ function addLandmarks(scene) {
         addCollider(hedge.position.x + Math.sin(angle) * Math.min(len, 26) * s,
           hedge.position.z + Math.cos(angle) * Math.min(len, 26) * s, 0.55);
       }
+      HEDGE_SEGMENTS.push({ x: hx, z: hz, angle, len: hedgeLen });
       hedgeCount += 1;
       }
     }
@@ -3246,11 +3341,22 @@ function addLandmarks(scene) {
     scarf.rotation.x = Math.PI / 2;
     scarf.position.y = 3.02;
     snowman.add(scarf);
-    snowman.position.set(quad.x - 24, heightAt(quad.x - 24, quad.z + 34) - 0.02, quad.z + 34);
+    // The old offset landed inside Fawick Hall's footprint; search
+    // outward from it until the snowman stands on clear quad grass.
+    let snowX = quad.x - 24; let snowZ = quad.z + 34;
+    outer: for (let r = 0; r <= 30; r += 2) {
+      for (let a = 0; a < 8; a += 1) {
+        const tx = quad.x - 24 + Math.cos(a * Math.PI / 4) * r;
+        const tz = quad.z + 34 + Math.sin(a * Math.PI / 4) * r;
+        if (!inAnyBuilding(tx, tz) && roadEdgeDistance(tx, tz) > 2.5
+          && !inLandKind(tx, tz, 'parking')) { snowX = tx; snowZ = tz; break outer; }
+      }
+    }
+    snowman.position.set(snowX, heightAt(snowX, snowZ) - 0.02, snowZ);
     snowman.userData.noDrape = true;
     tag(snowman, 'snowman');
     scene.add(snowman);
-    addCollider(quad.x - 24, quad.z + 34, 1.3);
+    addCollider(snowX, snowZ, 1.3);
   }
 
   // Railway level crossings: deck panels flush with the road, crossbucks
@@ -3301,21 +3407,28 @@ function addLandmarks(scene) {
           blade.rotation.z = tilt;
           post.add(blade);
         }
-        for (const lx of [-0.32, 0.32]) {
-          const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.17, 8, 8),
-            mat('#c23b47', { emissive: '#7f1d1d', emissiveIntensity: 0.35 }));
-          lamp.position.set(lx, 2.72, 0.12);
-          post.add(lamp);
+        // Flashing-light pair on both faces (both road approaches).
+        for (const fz of [-0.12, 0.12]) {
+          for (const lx of [-0.32, 0.32]) {
+            const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.17, 8, 8),
+              mat('#c23b47', { emissive: '#7f1d1d', emissiveIntensity: 0.35 }));
+            lamp.position.set(lx, 2.72, fz);
+            post.add(lamp);
+          }
         }
         if (crossing.gates && along > 0 && side > 0) {
-          const arm = new THREE.Mesh(new THREE.BoxGeometry(6.5, 0.16, 0.16),
+          // Gate arm across the approach lane (local Z runs along the
+          // road after the post rotation below), raised.
+          const arm = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.16, 6.5),
             mat('#e8e6da'));
-          arm.position.set(-3.1, 2.5, 0);
-          arm.rotation.z = 0.5; // raised
+          arm.position.set(0, 2.5, -side * 3.1);
+          arm.rotation.x = side * 0.5; // raised
           post.add(arm);
         }
         post.position.set(px, heightAt(px, pz) - 0.04, pz);
-        post.rotation.y = railAngle;
+        // Crossbuck blades face road traffic approaching the crossing
+        // (face normal across the rails), not edge-on along the rails.
+        post.rotation.y = railAngle + Math.PI / 2;
         post.userData.noDrape = true;
         tag(post, 'railCrossbuck');
         scene.add(post);
@@ -3662,8 +3775,8 @@ function addCampusDetail(scene) {
         for (let k = 0; k <= n; k += 1) {
           const t = k / n;
           if (t < 0.04 || t > 0.96) continue;
-          const sx = ax + (bx - ax) * t + nx * 2.75;
-          const sz = az + (bz - az) * t + nz * 2.75;
+          const sx = ax + (bx - ax) * t + nx * 1.7;
+          const sz = az + (bz - az) * t + nz * 1.7;
           if (inBuildingFast(sx, sz) || roadEdgeDistance(sx, sz) < 1.1) continue;
           if (ENTRANCES.some((e) => Math.hypot(e.x - sx, e.z - sz) < 4)) continue;
           if (!clearOfLand(sx, sz, ['parking', 'water', 'pitch', 'stadium'])) continue;
@@ -3708,6 +3821,7 @@ function addCampusDetail(scene) {
       const dl = Math.hypot(dx, dz) || 1;
       const px = vx + (dx / dl) * 0.22; const pz = vz + (dz / dl) * 0.22;
       if (inBuildingFast(px, pz)) continue;
+      if (roadEdgeDistance(px, pz) < 0.12) continue; // pipe in the carriageway/path
       const gy = heightAt(px, pz);
       const top = baseY + height - 0.1;
       if (top - gy < 3) continue;
@@ -3785,7 +3899,8 @@ function addCampusDetail(scene) {
       dAdd(scene, 'entranceSconces', 'sphere', 'glow', sx + e.outX * 0.14, e.baseY + 2.95,
         sz + e.outZ * 0.14, 0.36, 0.36, 0.36, yawQuat(0), '#ffd88a');
       const [px, pz] = at(s * 3.2, 2.5);
-      if (!inBuildingFast(px, pz) && roadEdgeDistance(px, pz) > -0.4) {
+      if (!inBuildingFast(px, pz) && roadEdgeDistance(px, pz) > -0.4
+        && clearOfLand(px, pz, ['parking', 'water', 'pitch', 'stadium'])) {
         dGroundBox(scene, 'planters', px, pz, 1.55, 0.62, 0.85, yaw, '#8a4f3d', 'std', -0.03);
         const gy = heightAt(px, pz);
         dAdd(scene, 'planterShrubs', 'sphere', 'std', px, gy + 0.82, pz,
@@ -3799,20 +3914,23 @@ function addCampusDetail(scene) {
     }
     const [rx, rz] = at(5.6, 2.8);
     if (!inBuildingFast(rx, rz) && roadEdgeDistance(rx, rz) > 0.2) {
-      for (let k = 0; k < 3; k += 1) {
-        const bx = rx + sideX * k * 0.95; const bz = rz + sideZ * k * 0.95;
-        dAdd(scene, 'bikeRacks', 'torus', 'metal', bx, heightAt(bx, bz) + 0.42, bz,
-          0.95, 0.95, 0.55, yawQuat(yaw + Math.PI / 2), '#8b979c', heightAt(bx, bz) - 0.05);
-      }
-      // Two more hoops where the ground stays clear, plus a rack collider.
-      for (let k = 3; k < 5; k += 1) {
+      // Every hoop checked individually: the old first three were
+      // unchecked and landed inside a building, on parking asphalt and
+      // on the stadium turf at three entrances.
+      const hoops = [];
+      for (let k = 0; k < 5; k += 1) {
         const bx = rx + sideX * k * 0.95; const bz = rz + sideZ * k * 0.95;
         if (inBuildingFast(bx, bz) || roadEdgeDistance(bx, bz) < 0.35) continue;
-        if (!clearOfLand(bx, bz, ['parking', 'water'])) continue;
+        if (!clearOfLand(bx, bz, ['parking', 'water', 'pitch', 'stadium'])) continue;
+        hoops.push([bx, bz]);
         dAdd(scene, 'bikeRacks', 'torus', 'metal', bx, heightAt(bx, bz) + 0.42, bz,
           0.95, 0.95, 0.55, yawQuat(yaw + Math.PI / 2), '#8b979c', heightAt(bx, bz) - 0.05);
       }
-      addCollider(rx + sideX * 1.9, rz + sideZ * 1.9, 0.8);
+      if (hoops.length) {
+        const hx = hoops.reduce((n, h) => n + h[0], 0) / hoops.length;
+        const hz = hoops.reduce((n, h) => n + h[1], 0) / hoops.length;
+        addCollider(hx, hz, 0.8);
+      }
     }
     // Trash can on the rack side of every entrance; picnic table on the
     // lawn side of every third, both clear of paths.
@@ -3832,8 +3950,16 @@ function addCampusDetail(scene) {
     }
     if (ei % 3 === 0) {
       const [px, pz] = at(-8.2, 7.2);
-      if (!inBuildingFast(px, pz) && roadEdgeDistance(px, pz) > 1.1
-        && clearOfLand(px, pz, ['parking', 'water', 'pitch', 'stadium'])) {
+      // Whole table footprint clear, not just its centre (one leg used
+      // to stand inside the building wall).
+      const picnicClear = [[0, 0], [1.1, 0.9], [-1.1, 0.9], [1.1, -0.9], [-1.1, -0.9]]
+        .every(([ds, dout]) => {
+          const qx = px + sideX * ds + e.outX * dout;
+          const qz = pz + sideZ * ds + e.outZ * dout;
+          return !inBuildingFast(qx, qz) && roadEdgeDistance(qx, qz) > 0.6
+            && clearOfLand(qx, qz, ['parking', 'water', 'pitch', 'stadium']);
+        });
+      if (picnicClear) {
         dGroundBox(scene, 'picnicTables', px, pz, 2.1, 0.1, 1.05, yaw, '#7a5c40', 'std', 0.74);
         for (const s of [-1, 1]) {
           const [sx2, sz2] = [px + e.outX * s * 0.82, pz + e.outZ * s * 0.82];
@@ -3846,7 +3972,12 @@ function addCampusDetail(scene) {
       }
     }
     const [gx, gz] = at(-5.8, 3.4);
-    if (!inBuildingFast(gx, gz) && roadEdgeDistance(gx, gz) > 0.3) {
+    if (!inBuildingFast(gx, gz) && roadEdgeDistance(gx, gz) > 0.3
+      && [-0.85, 0.85].every((s) => {
+        const px = gx + sideX * s; const pz = gz + sideZ * s;
+        return !inBuildingFast(px, pz) && roadEdgeDistance(px, pz) > 0.2
+          && clearOfLand(px, pz, ['parking', 'water', 'pitch', 'stadium']);
+      })) {
       const gy = heightAt(gx, gz);
       for (const s of [-0.85, 0.85]) {
         const px = gx + sideX * s; const pz = gz + sideZ * s;
@@ -3870,14 +4001,19 @@ function addCampusDetail(scene) {
         }
         addCollider(bx, bz, 0.9);
         const [tx, tz] = at(-2.9, 5.2);
-        dAdd(scene, 'trashBins', 'cyl', 'metal', tx, heightAt(tx, tz) + 0.42, tz,
-          0.62, 0.9, 0.62, yawQuat(0), '#2e4a3a', heightAt(tx, tz) - 0.03);
+        if (!inBuildingFast(tx, tz) && roadEdgeDistance(tx, tz) > 0.35
+          && clearOfLand(tx, tz, ['parking', 'water', 'pitch', 'stadium'])) {
+          dAdd(scene, 'trashBins', 'cyl', 'metal', tx, heightAt(tx, tz) + 0.42, tz,
+            0.62, 0.9, 0.62, yawQuat(0), '#2e4a3a', heightAt(tx, tz) - 0.03);
+          addCollider(tx, tz, 0.42);
+        }
       }
     }
   });
 
   // ----- roads: curbs, path edges, drains, manholes, reflectors, signs -----
   const streets = CAMPUS_ROADS.filter((r) => ['primary', 'residential', 'tertiary'].includes(r.cls));
+  const speedSignPts = [];
   for (const road of CAMPUS_ROADS) {
     if (road.subtype === 'rail') continue;
     if (road.cls === 'footway') {
@@ -3885,7 +4021,7 @@ function addCampusDetail(scene) {
       for (const side of [-1, 1]) {
         walkRoad(road.points, 6, side * (road.width / 2 + 0.1), (x, z, angle) => {
           if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < -0.25) return;
-          if (!clearOfLand(x, z, ['parking'])) return;
+          if (!clearOfLand(x, z, ['parking', 'pitch', 'stadium', 'water'])) return;
           dGroundBox(scene, 'pathEdges', x, z, 0.2, 0.08, 6.1, angle,
             hash01(x, z) > 0.5 ? '#a89f8d' : '#9c937f', 'std', -0.015);
         });
@@ -3896,7 +4032,7 @@ function addCampusDetail(scene) {
     for (const side of [-1, 1]) {
       walkRoad(road.points, 6, side * (road.width / 2 + 0.24), (x, z, angle) => {
         if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < 0.1) return;
-        if (!clearOfLand(x, z, ['parking'])) return;
+        if (!clearOfLand(x, z, ['parking', 'pitch', 'stadium', 'water', 'fairway', 'green', 'tee'])) return;
         dGroundBox(scene, 'curbs', x, z, 0.36, 0.18, 6.1, angle,
           hash01(x, z) > 0.5 ? '#b9bcb4' : '#a9aca4', 'std', -0.03);
       });
@@ -3918,6 +4054,13 @@ function addCampusDetail(scene) {
     if (road.name) {
       walkRoad(road.points, 190, road.width / 2 + 1.8, (x, z, angle) => {
         if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < 0.35) return;
+        // Split OSM ways used to stack duplicate signs within metres
+        // of each other (65 signs, 5 exact-overlap pairs, some on
+        // parking asphalt and one on the tennis pitch): one sign per
+        // ~90 m of street, on the verge only.
+        if (!clearOfLand(x, z, ['parking', 'water', 'pitch', 'stadium', 'fairway', 'green', 'tee'])) return;
+        if (speedSignPts.some(([px, pz]) => Math.hypot(px - x, pz - z) < 90)) return;
+        speedSignPts.push([x, z]);
         const gy = heightAt(x, z);
         dAdd(scene, 'speedSignPosts', 'cyl', 'metal', x, gy + 1.5, z,
           0.13, 3.1, 0.13, yawQuat(0), '#5c666b', gy - 0.04);
@@ -3974,6 +4117,10 @@ function addCampusDetail(scene) {
   }
   for (const [x, z, arms] of intersections) {
     const maxOther = Math.max(...arms.map((a) => a.width));
+    const cornerProps = []; // stop sign / planters / bollards never overlap
+    const cornerFree = (px, pz) => cornerProps.every(
+      ([qx, qz]) => Math.hypot(px - qx, pz - qz) > 1.6,
+    );
     for (const arm of arms) {
       const angle = Math.atan2(arm.dx, arm.dz);
       const cxp = x + arm.dx * (maxOther / 2 + 2.6);
@@ -3991,14 +4138,18 @@ function addCampusDetail(scene) {
       const bz = z + arm.dz * (maxOther / 2 + 5.4) - Math.sin(angle) * arm.width * 0.22;
       dGroundBox(scene, 'stopBars', bx, bz, arm.width * 0.42, 0.05, 0.55, angle, '#eef0e2', 'paint', 0.065);
     }
-    // One stop sign on a clear corner.
-    for (let k = 0; k < 8; k += 1) {
-      const a = (k / 8) * Math.PI * 2 + 0.4;
-      const px = x + Math.cos(a) * (maxOther / 2 + 2.2);
-      const pz = z + Math.sin(a) * (maxOther / 2 + 2.2);
+    // One stop sign on the right-hand corner of an approach arm,
+    // facing the traffic that must stop (the old arbitrary-corner
+    // sign faced the intersection centre, back to its own approach).
+    for (const arm of arms) {
+      const rightX = arm.dz; const rightZ = -arm.dx;
+      const px = x + arm.dx * (maxOther / 2 + 2.4) + rightX * (arm.width / 2 + 1.1);
+      const pz = z + arm.dz * (maxOther / 2 + 2.4) + rightZ * (arm.width / 2 + 1.1);
       if (inBuildingFast(px, pz) || roadEdgeDistance(px, pz) < 0.35) continue;
+      if (!clearOfLand(px, pz, ['parking', 'water', 'pitch', 'stadium'])) continue;
+      if (PROP_COLLIDERS.some((c) => Math.hypot(px - c.x, pz - c.z) < 1.1)) continue;
       const gy = heightAt(px, pz);
-      const face = Math.atan2(x - px, z - pz);
+      const face = Math.atan2(arm.dx, arm.dz);
       dAdd(scene, 'stopSignPosts', 'cyl', 'metal', px, gy + 1.55, pz,
         0.13, 3.2, 0.13, yawQuat(0), '#5c666b', gy - 0.04);
       dAdd(scene, 'stopSigns', 'oct', 'std', px, gy + 3.15, pz,
@@ -4006,6 +4157,7 @@ function addCampusDetail(scene) {
       dAdd(scene, 'stopSignFaces', 'oct', 'paint', px + Math.sin(face) * 0.06, gy + 3.15,
         pz + Math.cos(face) * 0.06, 1.18, 1.18, 0.04, yawQuat(face), '#f2f3ee');
       addCollider(px, pz, 0.32);
+      cornerProps.push([px, pz]);
       break;
     }
     // Planters on up to two clear corners of the intersection.
@@ -4015,6 +4167,7 @@ function addCampusDetail(scene) {
       const px = x + Math.cos(a) * (maxOther / 2 + 3.1);
       const pz = z + Math.sin(a) * (maxOther / 2 + 3.1);
       if (inBuildingFast(px, pz) || roadEdgeDistance(px, pz) < 1.05) continue;
+      if (!cornerFree(px, pz)) continue;
       if (!clearOfLand(px, pz, ['parking', 'water', 'pitch', 'stadium'])) continue;
       const gy = heightAt(px, pz);
       dGroundBox(scene, 'cornerPlanters', px, pz, 1.6, 0.58, 0.85, a, '#8a4f3d', 'std', -0.03);
@@ -4026,6 +4179,7 @@ function addCampusDetail(scene) {
           0.22, 0.22, 0.22, yawQuat(0), s < 0 ? '#c23b47' : '#e8c766');
       }
       addCollider(px, pz, 0.75);
+      cornerProps.push([px, pz]);
       plantersPlaced += 1;
     }
     // Bollards guarding two clear corners (the campus data has only one
@@ -4036,6 +4190,7 @@ function addCampusDetail(scene) {
       const px = x + Math.cos(a) * (maxOther / 2 + 2.0);
       const pz = z + Math.sin(a) * (maxOther / 2 + 2.0);
       if (inBuildingFast(px, pz) || roadEdgeDistance(px, pz) < 0.42) continue;
+      if (!cornerFree(px, pz)) continue;
       if (!clearOfLand(px, pz, ['parking', 'water'])) continue;
       const gy = heightAt(px, pz);
       dAdd(scene, 'cornerBollards', 'cyl', 'metal', px, gy + 0.43, pz,
@@ -4045,6 +4200,7 @@ function addCampusDetail(scene) {
       dAdd(scene, 'cornerBollardCaps', 'sphere', 'std', px, gy + 0.92, pz,
         0.27, 0.22, 0.27, yawQuat(0), '#39444a');
       addCollider(px, pz, 0.29);
+      cornerProps.push([px, pz]);
       bollardsPlaced += 1;
     }
   }
@@ -4071,6 +4227,19 @@ function addCampusDetail(scene) {
       best.heading, '#2e5fa3', 'paint', 0.045);
     dGroundBox(scene, 'accessibleStallSymbols', best.x, best.z, 0.9, 0.05, 1.3,
       best.heading, '#f2f3ee', 'paint', 0.075);
+    // Blue sign post at the stall head corner, facing the aisle, so
+    // the accessible stall reads even when a car covers the paint.
+    const signX = best.x - Math.sin(best.heading) * 2.45 + Math.cos(best.heading) * 1.2;
+    const signZ = best.z - Math.cos(best.heading) * 2.45 - Math.sin(best.heading) * 1.2;
+    if (roadEdgeDistance(signX, signZ) < -0.1 || inBuildingFast(signX, signZ)) continue;
+    const sgy = heightAt(signX, signZ);
+    dAdd(scene, 'accessibleSignPosts', 'cyl', 'metal', signX, sgy + 1.05, signZ,
+      0.11, 2.15, 0.11, yawQuat(0), '#5c666b', sgy - 0.04);
+    dBox(scene, 'accessibleSigns', signX, sgy + 1.95, signZ,
+      0.72, 0.72, 0.06, best.heading, '#2e5fa3');
+    dBox(scene, 'accessibleSignFaces', signX + Math.sin(best.heading) * 0.045,
+      sgy + 1.95, signZ + Math.cos(best.heading) * 0.045,
+      0.44, 0.44, 0.03, best.heading, '#f2f3ee');
   }
   for (const land of CAMPUS_LAND.filter((l) => l.kind === 'parking')) {
     for (let i = 0, j = land.poly.length - 1; i < land.poly.length; j = i, i += 1) {
@@ -4099,9 +4268,13 @@ function addCampusDetail(scene) {
         const gy = heightAt(x, z);
         dAdd(scene, 'parkingLightPoles', 'cyl', 'metal', x, gy + 3.7, z,
           0.22, 7.5, 0.22, yawQuat(0), '#39444a', gy - 0.04);
-        dBox(scene, 'parkingLightArms', x, gy + 7.45, z, 2.6, 0.14, 0.14, hash01(x, z) * 3, '#39444a', 'metal');
+        const armYaw = hash01(x, z) * 3;
+        dBox(scene, 'parkingLightArms', x, gy + 7.45, z, 2.6, 0.14, 0.14, armYaw, '#39444a', 'metal');
         for (const s of [-1.15, 1.15]) {
-          dAdd(scene, 'parkingLightHeads', 'sphere', 'glow', x + s, gy + 7.35, z,
+          // Heads on the arm ends (they used to sit east-west of the
+          // pole whatever direction the arm pointed, floating free).
+          dAdd(scene, 'parkingLightHeads', 'sphere', 'glow',
+            x + Math.cos(armYaw) * s, gy + 7.35, z - Math.sin(armYaw) * s,
             0.5, 0.36, 0.5, yawQuat(0), '#ffe4aa');
         }
         addCollider(x, z, 0.42);
@@ -4116,9 +4289,23 @@ function addCampusDetail(scene) {
     cx + Math.cos(angle) * lx + Math.sin(angle) * lz,
     cz - Math.sin(angle) * lx + Math.cos(angle) * lz,
   ];
+  const nearHedge = (x, z, d) => HEDGE_SEGMENTS.some((h) => {
+    const dx = Math.sin(h.angle); const dz = Math.cos(h.angle);
+    let t = (x - h.x) * dx + (z - h.z) * dz;
+    t = Math.max(-h.len / 2, Math.min(h.len / 2, t));
+    return Math.hypot(x - (h.x + dx * t), z - (h.z + dz * t)) < d;
+  });
   const clearSpot = (x, z, minRoad) => !inBuildingFast(x, z)
     && roadEdgeDistance(x, z) >= minRoad
-    && clearOfLand(x, z, ['parking', 'water', 'pitch', 'stadium', 'bunker']);
+    && clearOfLand(x, z, ['parking', 'water', 'pitch', 'stadium', 'bunker'])
+    // Benches/racks/hydrants/shelters/bollards/snow/shrubs never inside
+    // a hedge row (9 benches sat in hedges) or a gameplay clearing
+    // (crossing bollards stood inside the delivery ring).
+    && !nearHedge(x, z, 1.35)
+    && clearOfGameplay(x, z)
+    // Never on top of an already-placed prop (a crossing bollard
+    // shared its exact spot with a stop-sign post).
+    && !PROP_COLLIDERS.some((c) => Math.hypot(x - c.x, z - c.z) < 0.75);
   const farFrom = (list, x, z, d) => list.every(([px, pz]) => Math.hypot(px - x, pz - z) >= d);
 
   const benchPts = [];
@@ -4300,12 +4487,14 @@ function addCampusDetail(scene) {
     for (const side of [-1, 1]) {
       walkRoad(road.points, 23, side * (road.width / 2 + 1.05), (x, z, angle) => {
         if (snowMounds >= 330 || hash01(x, z, 71) > 0.38) return;
-        if (!clearSpot(x, z, 0.62)) return;
+        if (!clearSpot(x, z, 0.95)) return;
         snowMounds += 1;
         const gy = heightAt(x, z);
         const h = 0.65 + hash01(x, z, 73) * 0.5;
+        // Lateral radius stays on the verge (was up to 1.45 m, spilling
+        // across the kerb into the carriageway/path).
         dAdd(scene, 'snowMounds', 'cone', 'std', x, gy + h / 2 - 0.06, z,
-          1.7 + hash01(x, z, 79) * 1.2, h, 2.6 + hash01(x, z, 83) * 1.6,
+          1.25 + hash01(x, z, 79) * 0.65, h, 2.6 + hash01(x, z, 83) * 1.6,
           yawQuat(angle), hash01(x, z, 89) > 0.5 ? '#edf2f7' : '#e2eae6', gy - 0.06);
       });
     }
@@ -4322,6 +4511,7 @@ function addCampusDetail(scene) {
         const dl = Math.hypot(dx, dz) || 1;
         const px = vx + (dx / dl) * 2.6; const pz = vz + (dz / dl) * 2.6;
         if (!pointInPoly(px, pz, land.poly) || inBuildingFast(px, pz)) continue;
+        if (roadEdgeDistance(px, pz) < 1.7) continue; // pile radius 1.55, off the street/path
         if ((PLACEMENT ? PLACEMENT.cars : []).some(([qx, qz]) => Math.hypot(qx - px, qz - pz) < 3.6)) continue;
         if (heroPts.some(([qx, qz]) => Math.hypot(qx - px, qz - pz) < 3.6)) continue;
         cornerPiles += 1;
@@ -4346,10 +4536,13 @@ function addCampusDetail(scene) {
         const green = GREENS[Math.floor(hash01(x, z, 127) * GREENS.length)];
         dAdd(scene, 'pathShrubs', 'sphere', 'std', x, gy + h * 0.52, z,
           1.15, h, 1.15, yawQuat(hash01(x, z, 113) * 3), green, gy - 0.05);
-        dAdd(scene, 'pathShrubs', 'sphere', 'std', x + 0.34, gy + h * 0.4, z + 0.2,
-          0.8, h * 0.78, 0.8, yawQuat(hash01(x, z, 139) * 3), green, gy - 0.05);
-        dAdd(scene, 'pathShrubs', 'sphere', 'std', x - 0.32, gy + h * 0.44, z - 0.18,
-          0.85, h * 0.82, 0.85, yawQuat(hash01(x, z, 149) * 3), green, gy - 0.05);
+        // Companion blobs checked too (they used to land inside
+        // buildings and on parking asphalt).
+        for (const [ox, oz, s, hf, seed] of [[0.34, 0.2, 0.8, 0.78, 139], [-0.32, -0.18, 0.85, 0.82, 149]]) {
+          if (!clearSpot(x + ox, z + oz, 0.6)) continue;
+          dAdd(scene, 'pathShrubs', 'sphere', 'std', x + ox, gy + h * (hf * 0.54), z + oz,
+            s, h * hf, s, yawQuat(hash01(x, z, seed) * 3), green, gy - 0.05);
+        }
         if (hash01(x, z, 131) < 0.6) {
           dAdd(scene, 'pathShrubSnow', 'sphere', 'std', x, gy + h * 0.92, z,
             0.82, h * 0.3, 0.82, yawQuat(0), '#edf2f7');
@@ -4438,6 +4631,11 @@ function addCampusDetail(scene) {
       if (LAMP_POSITIONS.some(([lx, lz]) => Math.hypot(lx - x, lz - z) < 5)) continue;
       if (CROSSINGS.some(([cx2, cz2]) => Math.hypot(cx2 - x, cz2 - z) < 7)) continue;
       if (fountainPt && Math.hypot(fountainPt.x - x, fountainPt.z - z) < 17) continue;
+      // Not through a bench/rack/hydrant/shelter or a gameplay clearing.
+      if (!farFrom(benchPts, x, z, 3.5) || !farFrom(rackPts, x, z, 3.5)
+        || !farFrom(hydrantPts, x, z, 3) || !farFrom(busPts, x, z, 5)) continue;
+      if (!clearOfGameplay(x, z, 2.5)) continue;
+      if (nearHedge(x, z, 2.2)) continue;
       planted += 1;
       gridAdd(x, z);
       if (PLACEMENT) PLACEMENT.trees.push([x, z]);
@@ -4490,15 +4688,19 @@ function addCampusDetail(scene) {
   }
   for (const [x, z] of (PLACEMENT ? PLACEMENT.trees : [])) {
     if (!clearOfLand(x, z, ['forest', 'fairway', 'green', 'tee'])) continue;
+    // Mulch disc shrinks to the verge instead of painting over the
+    // path/road beside street trees.
+    const mulchD = Math.min(4.4, roadEdgeDistance(x, z) * 2 - 0.25);
+    if (mulchD < 1.4) continue;
     dAdd(scene, 'treeMulchRings', 'disc', 'paint', x, heightAt(x, z) + 0.025, z,
-      4.4, 1, 4.4, slopeQuaternion(x, z, 0), '#6b5138', heightAt(x, z) + 0.025);
+      mulchD, 1, mulchD, slopeQuaternion(x, z, 0), '#6b5138', heightAt(x, z) + 0.025);
   }
   (PLACEMENT ? PLACEMENT.trees : []).forEach(([x, z], i) => {
     if (hash01(i, 21) > 0.45) return;
     const a = hash01(i, 22) * Math.PI * 2;
     const sx = x + Math.cos(a) * 2.9; const sz = z + Math.sin(a) * 2.9;
     if (inBuildingFast(sx, sz) || roadEdgeDistance(sx, sz) < 0.5) return;
-    if (!clearOfLand(sx, sz, ['parking', 'water', 'pitch', 'stadium'])) return;
+    if (!clearOfLand(sx, sz, ['parking', 'water', 'pitch', 'stadium', 'fairway', 'green', 'tee', 'bunker'])) return;
     const r = 1.1 + hash01(i, 23) * 0.9;
     const gy = heightAt(sx, sz);
     dAdd(scene, 'treeShrubs', 'sphere', 'std', sx, gy + r * 0.34, sz,
@@ -4516,8 +4718,14 @@ function addCampusDetail(scene) {
   for (let attempt = 0; attempt < 3200 && patches < 950; attempt += 1) {
     const x = (rand() * 2 - 1) * (GAME_CONFIG.world.boundary - 12);
     const z = (rand() * 2 - 1) * (GAME_CONFIG.world.depthBoundary - 12);
-    if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < 1.3 || onExcludedLand(x, z)) continue;
     const r = 3.5 + rand() * 6;
+    // Whole disc on grass: centre clear of roads/paths by its radius
+    // (green discs used to paint over pavement and lot edges), and
+    // rim samples clear of buildings/excluded land.
+    if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < r / 2 + 0.25 || onExcludedLand(x, z)) continue;
+    if ([[r / 2, 0], [-r / 2, 0], [0, r / 2], [0, -r / 2]].some(
+      ([dx, dz]) => inBuildingFast(x + dx, z + dz) || onExcludedLand(x + dx, z + dz),
+    )) continue;
     dAdd(scene, 'grassPatches', 'disc', 'paint', x, heightAt(x, z) + 0.012, z,
       r, 1, r * (0.55 + rand() * 0.5), slopeQuaternion(x, z, rand() * 3),
       ['#6b9a58', '#7fae66', '#5f8a4e', '#719c5d', '#86b96e'][Math.floor(rand() * 5)],
@@ -4547,6 +4755,9 @@ function addCampusDetail(scene) {
     for (let k = 0; k < 6; k += 1) {
       const a = (k / 6) * Math.PI * 2 + 0.3;
       const bx = fountain.x + Math.cos(a) * 10; const bz = fountain.z + Math.sin(a) * 10;
+      // The quad brick walk passes east of the basin; benches whose
+      // legs would stand on it are skipped, not blocking the walk.
+      if (roadEdgeDistance(bx, bz) < 0.85) continue;
       const yaw = Math.atan2(Math.cos(a), Math.sin(a));
       dGroundBox(scene, 'fountainBenches', bx, bz, 2.1, 0.14, 0.58, yaw, '#7a5c40', 'std', 0.42);
       for (const s of [-0.85, 0.85]) {
@@ -4571,7 +4782,7 @@ function addCampusDetail(scene) {
   }
 
   // ----- lamps: twin heads, base collars, wreath berries, string lights -----
-  LAMP_POSITIONS.forEach(([x, z, angle, name]) => {
+  LAMP_POSITIONS.forEach(([x, z, angle, name, sideSign]) => {
     const gy = heightAt(x, z);
     dAdd(scene, 'lampBaseCollars', 'cyl', 'metal', x, gy + 0.24, z,
       0.64, 0.56, 0.64, yawQuat(0), '#28343a', gy - 0.04);
@@ -4584,7 +4795,9 @@ function addCampusDetail(scene) {
     if (name && BANNER_LAMP_KEYS.has(`${x.toFixed(1)},${z.toFixed(1)}`)) {
       for (let k = 0; k < 7; k += 1) {
         const t = (k / 7) * Math.PI * 2;
-        const lx = Math.cos(t) * 0.55; const lz = 0.2;
+        // Berries on the wreath ring itself (centre offset toward the
+        // road like the wreath), not in a floating ring beside it.
+        const lx = -(sideSign || 1) * 0.55 + Math.cos(t) * 0.55; const lz = 0;
         dAdd(scene, 'wreathBerries', 'sphere', 'std',
           x + lx * Math.cos(angle) + lz * Math.sin(angle), gy + 3.1 + Math.sin(t) * 0.55,
           z - lx * Math.sin(angle) + lz * Math.cos(angle),
@@ -4600,6 +4813,7 @@ function addCampusDetail(scene) {
     if (!aName || aName !== bName) continue;
     const dist = Math.hypot(bx - ax, bz - az);
     if (dist < 20 || dist > 48) continue;
+    if ([0.25, 0.5, 0.75].some((t) => inBuildingFast(ax + (bx - ax) * t, az + (bz - az) * t))) continue;
     spans += 1;
     for (let k = 1; k < 10; k += 1) {
       const t = k / 10;
@@ -4793,8 +5007,17 @@ function addCampusDetail(scene) {
   const softball = place('Softball Field');
   if (softball) diamondDetail(softball, 18.29, 38, 355, [-8, 292]);
   // Field light masts (toned heads, colliders) + Weaver bleacher.
-  const mastAt = (x, z, h = 18) => {
-    if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < 0.4) return;
+  const mastAt = (mx, mz, h = 18) => {
+    // Step off parking asphalt / carriageway to the field edge (the
+    // Jannen SE mast stood in the lot corner by the road).
+    let x = mx; let z = mz; let placed = false;
+    for (const [dx, dz] of [[0, 0], [-6, 0], [6, 0], [0, -6], [0, 6], [-12, 0], [0, -12]]) {
+      const tx = mx + dx; const tz = mz + dz;
+      if (inBuildingFast(tx, tz) || roadEdgeDistance(tx, tz) < 0.6) continue;
+      if (!clearOfLand(tx, tz, ['parking', 'water'])) continue;
+      x = tx; z = tz; placed = true; break;
+    }
+    if (!placed) return;
     const gy = heightAt(x, z);
     dAdd(scene, 'fieldLightMasts', 'cyl', 'metal', x, gy + h / 2, z,
       0.5, h, 0.5, yawQuat(0), '#39444a', gy - 0.04);
@@ -4829,6 +5052,7 @@ function addCampusDetail(scene) {
     const tx = (minX + maxX) / 2; const tz = (minZ + maxZ) / 2;
     if (!pointInPoly(tx, tz, land.poly)) continue;
     for (const [dx, color] of [[-2.2, '#f2f3ee'], [2.2, '#3586a3']]) {
+      if (!pointInPoly(tx + dx, tz, land.poly)) continue; // marker on its tee
       const gy = heightAt(tx + dx, tz);
       dAdd(scene, 'golfTeeMarkers', 'sphere', 'std', tx + dx, gy + 0.22, tz,
         0.45, 0.45, 0.45, yawQuat(0), color, gy - 0.03);
@@ -4958,6 +5182,7 @@ export function createWorld(scene) {
   PROP_COLLIDERS = [];
   DETAIL = null;
   ENTRANCES = []; LAMP_POSITIONS = []; CROSSINGS = []; BANNER_LAMP_KEYS = new Set();
+  HEDGE_SEGMENTS = [];
   PLACEMENT = {
     cars: [], hero: [], trees: [], lamps: [], signs: [], labels: [],
     entrances: [], crosswalks: [], lotSigns: [], pitchMarkings: [],
@@ -5154,7 +5379,16 @@ export function createWorld(scene) {
   const goalMarker = makeLabel('DELIVERY ZONE - JAMES UNIVERSITY CENTER', '#ffdc93', 24);
   goalMarker.position.set(DELIVERY_POINT.x, 7.5, DELIVERY_POINT.z);
   scene.add(goalMarker);
-  addTree(scene, DELIVERY_POINT.x + 11, DELIVERY_POINT.z + 4, 1.7, true);
+  // Festive tree beside the ring on clear grass (the old spot stood
+  // 2.78 m inside the service-road surface east of the ring).
+  for (const [dx, dz] of [[11, -9], [14, -6], [9, -12], [-11, -8], [16, -10]]) {
+    const tx = DELIVERY_POINT.x + dx; const tz = DELIVERY_POINT.z + dz;
+    if (roadEdgeDistance(tx, tz) > 2.5 && !inAnyBuilding(tx, tz)
+      && !inLandKind(tx, tz, 'parking')) {
+      addTree(scene, tx, tz, 1.7, true);
+      break;
+    }
+  }
 
   // Real-campus signage/details (v0.30 verification): arena fascia, ARC
   // gable lettering, Ketner identity, Hershey wing zoning, blue
@@ -5168,8 +5402,10 @@ export function createWorld(scene) {
   const arena = CAMPUS_LOCATIONS.find((p) => p.name.includes('Thunder Ice Arena'));
   if (arena) {
     signAt('THUNDER ICE ARENA', '#ffffff', 30, arena.x, heightAt(arena.x, arena.z) + 13.5, arena.z - 48);
-    const brickBase = new THREE.Mesh(new THREE.BoxGeometry(54, 3.6, 96), mat('#a34d3d', { roughness: 0.95 }));
-    brickBase.position.set(arena.x, heightAt(arena.x, arena.z) + 1.6, arena.z);
+    // Brick plinth inside the arena footprint (54x96 spilled past the
+    // south wall onto the service road).
+    const brickBase = new THREE.Mesh(new THREE.BoxGeometry(50, 3.6, 88), mat('#a34d3d', { roughness: 0.95 }));
+    brickBase.position.set(arena.x, heightAt(arena.x, arena.z) + 1.6, arena.z - 4);
     brickBase.userData.noDrape = true; tag(brickBase, 'arenaBrickBase');
     scene.add(brickBase);
   }
@@ -5182,10 +5418,8 @@ export function createWorld(scene) {
     southWing.position.set(hershey.x, heightAt(hershey.x, hershey.z) + 2, hershey.z + 58);
     southWing.userData.noDrape = true; tag(southWing, 'hersheyBrickWing');
     scene.add(southWing);
-    const eastWing = new THREE.Mesh(new THREE.BoxGeometry(3, 6, 110), mat('#efe9da', { roughness: 0.9 }));
-    eastWing.position.set(hershey.x + 38, heightAt(hershey.x, hershey.z) + 3, hershey.z);
-    eastWing.userData.noDrape = true; tag(eastWing, 'hersheyEastWing');
-    scene.add(eastWing);
+    // No freestanding east "wing": the old 3x110 m wall stood in the
+    // parking lot east of Hershey, detached from the building.
   }
   for (const [sx, sz, label] of [[372, -372, 'ADMISSIONS ->'], [400, -372, '<- ATHLETICS'], [386, -330, 'WELCOME CENTER ->']]) {
     if (roadEdgeDistance(sx, sz) < 0.4) continue;
@@ -5194,22 +5428,29 @@ export function createWorld(scene) {
     pole.userData.noDrape = true; scene.add(pole);
     signAt(label, '#9fd0ff', 7, sx, heightAt(sx, sz) + 2.7, sz);
   }
-  for (let mz = -380; mz < -250; mz += 22) {
-    if (roadEdgeDistance(385.8, mz) > -0.5 && !inAnyBuilding(385.8, mz)) {
-      addTree(scene, 385.8, mz, 1.5, mz % 44 === 0);
-    }
-  }
+  // No trees in the University Avenue median sliver: it is ~2.8 m wide,
+  // so a 1.5-scale cone (radius ~1.9 m from 0.7 m up) hung over both
+  // carriageways at car height. The median shrubs + flag pole stay.
   const boundaryMat = mat('#5c8a4e', { transparent: true, opacity: 0.55 });
   const boundarySegments = [];
-  const boundaryClear = (x, z) => roadEdgeDistance(x, z) > 2;
+  // Whole segment sampled: hedge never crosses a road exit, a building
+  // or the west pond (centre-only checks let 6 segments do exactly that).
+  const boundaryClear = (x, z, w, d) => {
+    for (let t = -0.5; t <= 0.51; t += 0.125) {
+      const px = x + w * t; const pz = z + d * t;
+      if (roadEdgeDistance(px, pz) < 1.2 || inAnyBuilding(px, pz)
+        || inLandKind(px, pz, 'water')) return false;
+    }
+    return true;
+  };
   for (const x of [-GAME_CONFIG.world.boundary, GAME_CONFIG.world.boundary]) {
     for (let z = -GAME_CONFIG.world.depthBoundary; z < GAME_CONFIG.world.depthBoundary; z += 16) {
-      if (boundaryClear(x, z + 8)) boundarySegments.push([x, z + 8, 1.4, 16.2]);
+      if (boundaryClear(x, z + 8, 0, 16.2)) boundarySegments.push([x, z + 8, 1.4, 16.2]);
     }
   }
   for (const z of [-GAME_CONFIG.world.depthBoundary, GAME_CONFIG.world.depthBoundary]) {
     for (let x = -GAME_CONFIG.world.boundary; x < GAME_CONFIG.world.boundary; x += 16) {
-      if (boundaryClear(x + 8, z)) boundarySegments.push([x + 8, z, 16.2, 1.4]);
+      if (boundaryClear(x + 8, z, 16.2, 0)) boundarySegments.push([x + 8, z, 16.2, 1.4]);
     }
   }
   const boundary = new THREE.InstancedMesh(
@@ -5283,6 +5524,7 @@ function addTree(scene, x, z, scale = 1, festive = false) {
     }
   }
   scene.add(group);
+  addCollider(x, z, 0.45 * scale); // solid trunk, like every other tree
   return group;
 }
 

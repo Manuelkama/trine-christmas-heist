@@ -1035,3 +1035,554 @@ kbd { border-radius: 6px; border: none; background: rgba(255,255,255,0.18); font
 @media (prefers-reduced-transparency: reduce) {
   .menu-panel { backdrop-filter: none; -webkit-backdrop-filter: none; }
 }
+
+/* ===== Depot Grill Party chat (v0.31.0) ===== */
+.chat-bar {
+  position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%);
+  z-index: 45; display: flex; gap: 6px; align-items: center;
+  width: min(420px, calc(100vw - 24px)); padding: 5px;
+  border-radius: 999px; border: 1px solid rgba(255,255,255,0.18);
+  background: rgba(10, 24, 40, 0.42);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  font-family: -apple-system, 'SF Pro Text', 'Helvetica Neue', sans-serif;
+}
+.chat-bar.hidden { display: none; }
+.chat-input {
+  flex: 1 1 auto; min-width: 0; height: 34px; padding: 0 14px;
+  border: none; border-radius: 999px; outline: none;
+  background: rgba(255,255,255,0.14); color: #fff; font-size: 14px;
+}
+.chat-input::placeholder { color: rgba(255,255,255,0.65); }
+.chat-send {
+  flex: 0 0 auto; height: 34px; padding: 0 16px; cursor: pointer;
+  border: none; border-radius: 999px; font-weight: 700; font-size: 13px;
+  color: #16294d; background: linear-gradient(180deg, #f2d98c, #e8c766);
+}
+@media (max-width: 640px) {
+  .chat-bar { bottom: calc(118px + env(safe-area-inset-bottom)); width: calc(100vw - 20px); }
+  .chat-input { font-size: 16px; /* stops iOS zoom on focus */ }
+}
+
+/* ===== Emote bar (v0.32.0) ===== */
+.emote-bar {
+  position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
+  z-index: 44; display: flex; gap: 5px; padding: 5px;
+  max-width: min(560px, calc(100vw - 16px)); overflow-x: auto;
+  scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  border-radius: 999px; border: 1px solid rgba(255,255,255,0.16);
+  background: rgba(10, 24, 40, 0.34);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  font-family: -apple-system, 'SF Pro Text', 'Helvetica Neue', sans-serif;
+}
+.emote-bar::-webkit-scrollbar { display: none; }
+.emote-btn {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 5px;
+  height: 34px; padding: 0 10px; cursor: pointer;
+  border: none; border-radius: 999px; color: #fff;
+  background: rgba(255,255,255,0.10); font-size: 12px; font-weight: 600;
+  transition: transform 0.18s cubic-bezier(0.32,0.72,0,1), background 0.18s;
+  touch-action: manipulation;
+}
+.emote-btn:hover { background: rgba(255,255,255,0.22); transform: translateY(-1px); }
+.emote-btn:active { transform: scale(0.94); }
+.emote-btn.emote-active { background: linear-gradient(180deg, #f2d98c, #e8c766); color: #16294d; }
+.emote-icon { font-size: 15px; line-height: 1; }
+.emote-btn kbd {
+  font: 700 9px -apple-system, sans-serif; opacity: 0.65;
+  border: 1px solid rgba(255,255,255,0.35); border-radius: 4px; padding: 1px 4px;
+}
+.emote-btn.emote-active kbd { border-color: rgba(22,41,77,0.4); }
+/* Party: chat sits above the emote bar. */
+.chat-bar { bottom: 62px; }
+@media (max-width: 640px) {
+  .emote-bar { bottom: calc(172px + env(safe-area-inset-bottom)); padding: 4px; gap: 4px; }
+  .emote-btn { height: 36px; padding: 0 9px; }
+  .emote-label, .emote-btn kbd { display: none; }
+  .emote-icon { font-size: 17px; }
+  .chat-bar { bottom: calc(118px + env(safe-area-inset-bottom)); }
+}
+
+/* ===== v0.33.1 party HUD + never cover music/stamina =====
+   Party: hide minimap, objective, timer, Kisko, detection, scooter.
+   Keep chat, emotes, radio, stamina, EXIT (+ touch controls/toast).
+   Radio + stamina are always fully visible: highest HUD z-order and
+   every centred bar reserves their space instead of stacking over. */
+.game-screen.party-mode .hud-top,
+.game-screen.party-mode .hud-right,
+.game-screen.party-mode .detection-pill,
+.game-screen.party-mode .scooter-pill { display: none !important; }
+
+.radio-pill { z-index: 80; }
+.hud-bottom-left { z-index: 79; }
+.chat-bar { z-index: 45; }
+.emote-bar { z-index: 44; }
+.toast { z-index: 43; }
+.scooter-pill { z-index: 42; }
+
+/* Desktop/narrow: centred bars shrink (and scroll) before they can
+   reach the radio/stamina column on the left or EXIT on the right. */
+.emote-bar { max-width: min(560px, calc(100vw - 540px)); }
+.chat-bar { width: min(420px, calc(100vw - 380px)); }
+.toast { max-width: min(560px, calc(100vw - 400px)); }
+.simple-menu-inner { padding-bottom: 104px; } /* menu scroll clears radio */
+
+@media (max-width: 640px) {
+  /* Left column stack, nothing overlapping: radio (bottom), stamina
+     above it, joystick above stamina. Stamina is visible on phones. */
+  .radio-pill {
+    left: calc(8px + env(safe-area-inset-left));
+    bottom: calc(6px + env(safe-area-inset-bottom));
+    width: min(212px, calc(100vw - 16px));
+  }
+  .hud-bottom-left {
+    display: block;
+    left: calc(8px + env(safe-area-inset-left));
+    bottom: calc(50px + env(safe-area-inset-bottom));
+    max-width: 118px;
+  }
+  .stamina-card { width: 112px; padding: 4px 8px; }
+  .virtual-stick {
+    left: calc(12px + env(safe-area-inset-left));
+    bottom: calc(92px + env(safe-area-inset-bottom));
+    width: 100px; height: 100px;
+  }
+  .touch-main-actions, .touch-action-stack {
+    bottom: calc(92px + env(safe-area-inset-bottom));
+  }
+  /* Centred bars sit above the whole touch cluster. */
+  .emote-bar {
+    bottom: calc(202px + env(safe-area-inset-bottom));
+    max-width: calc(100vw - 16px); width: auto;
+  }
+  .chat-bar {
+    bottom: calc(254px + env(safe-area-inset-bottom));
+    width: calc(100vw - 20px);
+  }
+  .toast {
+    bottom: calc(308px + env(safe-area-inset-bottom));
+    max-width: calc(100vw - 24px);
+  }
+  .scooter-pill { bottom: calc(254px + env(safe-area-inset-bottom)); }
+  .game-screen.party-mode .quit-button {
+    top: calc(10px + env(safe-area-inset-top)); bottom: auto;
+    right: calc(10px + env(safe-area-inset-right));
+  }
+}
+@media (max-height: 500px) and (pointer: coarse) {
+  .hud-bottom-left {
+    display: block;
+    left: calc(8px + env(safe-area-inset-left));
+    bottom: calc(48px + env(safe-area-inset-bottom));
+    max-width: 110px;
+  }
+  .stamina-card { width: 104px; padding: 4px 8px; }
+  .virtual-stick { bottom: calc(88px + env(safe-area-inset-bottom)); width: 88px; height: 88px; }
+  .touch-main-actions, .touch-action-stack { bottom: calc(88px + env(safe-area-inset-bottom)); }
+  .emote-bar { bottom: calc(186px + env(safe-area-inset-bottom)); max-width: calc(100vw - 16px); }
+  .chat-bar { bottom: calc(234px + env(safe-area-inset-bottom)); width: min(420px, calc(100vw - 20px)); }
+  .toast { bottom: auto; top: calc(54px + env(safe-area-inset-top)); }
+}
+
+/* Toast never overlaps chat/emote/scooter bars (v0.33.1 HUD audit). */
+.toast { bottom: 118px; }
+@media (max-width: 640px) {
+  .toast { bottom: calc(308px + env(safe-area-inset-bottom)); }
+}
+@media (max-height: 500px) and (pointer: coarse) {
+  .toast { top: calc(104px + env(safe-area-inset-top)); bottom: auto; }
+}
+
+/* ===== HUD layout zones: nothing covers anything =====
+   Every HUD element owns an explicit zone with a fixed height and a
+   >=12px gap to its neighbours, at every breakpoint. Bottom-left column:
+   radio, stamina above it, chat dock above that. Bottom-right column:
+   EXIT, emote bar above it (right-aligned, grows leftwards, scrolls).
+   Toast + detection own the top-centre strip; scooter shares the chat
+   zone (party hides the scooter, non-party hides chat, never both).
+   Party mode still hides hud-top/hud-right/detection/scooter; the radio
+   stays visible in menu, game and result (music is never covered). */
+
+/* Join Public Party (room card) */
+.room-public {
+  width: 100%; margin-top: 10px; border: none; color: #16294d;
+  background: linear-gradient(180deg, #f2d98c, #e8c766);
+  box-shadow: var(--shadow-soft), inset 0 1px 0 rgba(255,255,255,0.65);
+}
+.room-public:hover { background: linear-gradient(180deg, #f6e2a4, #eecf7d); }
+.room-public-note {
+  margin: 7px 0 0; text-align: center; font-size: 12px; font-weight: 600;
+  color: rgba(255,255,255,0.72);
+}
+
+/* Chat dock: recent-message feed above the input bar. The dock is
+   bottom-anchored, so the input never moves; the feed grows upwards
+   into its reserved zone and clips older messages at the top. */
+.chat-dock {
+  position: absolute; z-index: 46;
+  display: flex; flex-direction: column; gap: 8px;
+  font-family: -apple-system, 'SF Pro Text', 'Helvetica Neue', sans-serif;
+}
+.chat-feed {
+  display: flex; flex-direction: column; justify-content: flex-end;
+  align-items: flex-start; gap: 5px; overflow: hidden;
+  pointer-events: none;
+}
+.chat-feed:empty { display: none; }
+.chat-message {
+  flex: 0 0 auto; max-width: 100%; padding: 6px 11px; border-radius: 14px;
+  background: rgba(10, 24, 40, 0.52); border: 1px solid rgba(255,255,255,0.16);
+  backdrop-filter: blur(14px) saturate(150%);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+  color: #fff; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere;
+}
+.chat-message .chat-name { color: var(--gold); font-weight: 700; margin-right: 6px; }
+.chat-message-own {
+  align-self: flex-end; color: #16294d;
+  background: rgba(232, 199, 102, 0.9); border-color: rgba(255,255,255,0.35);
+}
+.chat-message-own .chat-name { color: #16294d; }
+.chat-dock .chat-bar {
+  position: relative; left: auto; right: auto; bottom: auto;
+  transform: none; width: 100%;
+}
+
+/* Result overlay is a modal: HUD controls leave instead of covering it.
+   The radio stays (music keeps playing, bottom-left, clear of the card). */
+.game-screen.result-open .emote-bar,
+.game-screen.result-open .chat-dock,
+.game-screen.result-open .quit-button,
+.game-screen.result-open .hud-bottom-left,
+.game-screen.result-open .touch-controls,
+.game-screen.result-open .detection-pill,
+.game-screen.result-open .scooter-pill,
+.game-screen.result-open .toast { display: none !important; }
+
+/* --- Desktop (>900px): left column radio/stamina/chat, right EXIT/emotes --- */
+.radio-pill {
+  left: 12px; right: auto; bottom: 12px;
+  width: 240px; height: 44px; min-height: 44px;
+  padding: 5px 10px 5px 6px; gap: 7px; z-index: 80;
+}
+.radio-art { width: 30px; height: 30px; }
+.radio-track { font-size: 12px; }
+.radio-artist { font-size: 10px; }
+.radio-btn { width: 26px; height: 26px; }
+.radio-btn-main { width: 32px; height: 32px; }
+.hud-bottom-left {
+  left: 12px; right: auto; top: auto; bottom: 68px; /* 12px above radio */
+  max-width: 150px; z-index: 79;
+}
+.stamina-card { width: 150px; height: 36px; padding: 6px 10px; }
+.quit-button {
+  left: auto; right: 12px; top: auto; bottom: 12px;
+  width: 84px; height: 44px; min-height: 44px; padding: 0; z-index: 47;
+}
+.emote-bar {
+  left: auto; right: 12px; bottom: 68px; transform: none; /* above EXIT */
+  width: fit-content; max-width: min(640px, calc(100vw - 186px)); /* all 8 emotes, no scroll */
+  height: 46px; padding: 5px; z-index: 45;
+}
+.emote-btn { height: 34px; }
+.chat-dock { left: 12px; bottom: 126px; width: 320px; } /* above stamina+emotes */
+.chat-feed { max-height: min(140px, max(34px, calc(100vh - 390px))); }
+.chat-dock .chat-bar { height: 46px; padding: 5px; }
+.scooter-pill { left: 50%; bottom: 126px; height: 32px; z-index: 44; }
+.detection-pill {
+  left: 50%; top: 108px; transform: translateX(-50%);
+  height: 34px; padding: 6px 14px; z-index: 43;
+}
+.detection-track { width: 110px; }
+.toast {
+  left: 50%; top: 154px; bottom: auto; z-index: 48;
+  max-width: min(480px, calc(100vw - 700px)); /* clears feed + minimap */
+  padding: 10px 18px; font-size: 13.5px;
+}
+.hud-top { padding: 8px 12px; }
+.hud-right { top: 72px; right: 12px; width: 176px; }
+
+/* --- Narrow window (641-900px), mouse/trackpad: same columns, tighter --- */
+@media (max-width: 900px) {
+  .radio-pill { left: 10px; bottom: 10px; width: 228px; height: 42px; min-height: 42px; }
+  .hud-bottom-left { left: 10px; bottom: 64px; max-width: 140px; }
+  .stamina-card { width: 140px; height: 34px; }
+  .quit-button { right: 10px; bottom: 10px; width: 80px; height: 42px; min-height: 42px; }
+  .emote-bar {
+    right: 10px; bottom: 64px; height: 44px;
+    max-width: calc(100vw - 182px); /* left edge clears stamina column */
+  }
+  .chat-dock { left: 10px; bottom: 120px; width: 320px; }
+  .chat-feed { max-height: min(132px, max(34px, calc(100vh - 384px))); }
+  .scooter-pill { bottom: 120px; }
+  .toast { top: 154px; max-width: min(440px, calc(100vw - 420px)); }
+  .detection-pill { top: 108px; max-width: calc(100vw - 400px); }
+  .detection-track { width: 64px; flex: 0 1 auto; min-width: 32px; }
+  #detection-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .hud-right { top: 72px; right: 10px; width: 176px; }
+}
+
+/* --- Tablet touch (641-900px, coarse): touch cluster gets its own zones.
+   Left: radio/stamina/joystick stacked. Right: EXIT, touch buttons above
+   it, emotes above the buttons, minimap column shrunk clear of both. --- */
+@media (min-width: 641px) and (max-width: 900px) and (pointer: coarse) {
+  .touch-controls {
+    display: block; position: absolute; inset: auto 0 0 0; height: 0;
+    pointer-events: none; z-index: 6;
+  }
+  .desktop-help { display: none; }
+  .virtual-stick {
+    left: 14px; bottom: 110px; width: 112px; height: 112px; /* above stamina */
+    pointer-events: auto; touch-action: none;
+  }
+  .touch-main-actions {
+    right: 14px; bottom: 64px; /* 12px above EXIT */
+    display: grid; grid-template-columns: repeat(2, 68px); gap: 8px;
+    pointer-events: auto;
+  }
+  .touch-action-stack {
+    right: 166px; bottom: 64px;
+    display: flex; flex-direction: column; gap: 8px; pointer-events: auto;
+  }
+  .touch-button, .touch-interact { min-width: 68px; height: 48px; }
+  .emote-bar { bottom: 180px; max-width: calc(100vw - 152px); } /* above touch */
+  .chat-dock { bottom: 236px; } /* 12px above emotes/joystick */
+  .chat-feed { max-height: min(132px, max(30px, calc(100vh - 470px))); }
+  .scooter-pill { bottom: 236px; }
+  .toast { top: 122px; max-width: min(420px, calc(100vw - 320px)); }
+  .detection-pill {
+    top: 76px; left: 10px; transform: none; max-width: 240px;
+  }
+  .detection-track { width: 56px; }
+  .hud-right { top: 68px; right: 10px; width: 132px; gap: 6px; }
+  .map-card { padding: 6px; pointer-events: auto; }
+  .map-card .map-heading { margin-bottom: 6px; }
+  .map-card .map-legend { display: none; }
+  .kisko-card { padding: 6px 8px; }
+  .kisko-card strong { font-size: 16px; }
+}
+
+/* --- Phones (<=640px portrait): bottom row radio+EXIT, stamina above
+   radio, joystick/touch above that, emotes right-aligned above touch,
+   chat dock above emotes, toast/scooter share the chat zone. --- */
+@media (max-width: 640px) {
+  .hud-top {
+    grid-template-columns: 1fr auto; gap: 6px;
+    padding: calc(6px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-right)) 0 calc(8px + env(safe-area-inset-left));
+  }
+  .hud-brand { display: none; }
+  .objective-card { justify-self: stretch; max-width: none; padding: 5px 9px; }
+  .objective-card small, .timer-card small { display: none; }
+  .objective-card strong { font-size: 13px; }
+  .objective-card span { font-size: 10px; }
+  .timer-card { padding: 5px 9px; }
+  .timer-card strong { font-size: 17px; }
+  .timer-card span { font-size: 8px; }
+  .hud-right {
+    top: calc(58px + env(safe-area-inset-top));
+    right: calc(8px + env(safe-area-inset-right)); width: 104px; gap: 5px;
+  }
+  .map-card { padding: 4px; pointer-events: auto; }
+  .map-card .map-heading, .map-card .map-legend { display: none; }
+  .map-card.map-expanded {
+    width: min(50vw, 190px); margin-left: calc(104px - min(50vw, 190px));
+  }
+  .hud-right:has(.map-expanded) .kisko-card { display: none; }
+  .kisko-card { padding: 4px 7px; }
+  .kisko-card .map-heading span { display: none; }
+  .kisko-card .map-heading { margin: 0; justify-content: flex-end; font-size: 10px; }
+  .kisko-card strong { font-size: 10px; margin-top: 1px; }
+  .kisko-card .kisko-bottom { font-size: 8px; }
+  .kisko-card kbd { display: none; }
+  .detection-pill {
+    top: calc(58px + env(safe-area-inset-top));
+    left: calc(8px + env(safe-area-inset-left)); transform: none;
+    height: 26px; padding: 4px 10px; font-size: 10.5px; gap: 6px;
+    max-width: min(180px, calc(100vw - 176px)); /* clears minimap, even expanded */
+  }
+  .detection-track { width: 42px; height: 5px; }
+  .radio-pill {
+    left: calc(8px + env(safe-area-inset-left)); right: auto;
+    bottom: calc(8px + env(safe-area-inset-bottom));
+    width: min(212px, calc(100vw - 108px)); /* clears EXIT */
+    height: 40px; min-height: 40px; padding: 4px 8px 4px 5px; gap: 5px;
+  }
+  .radio-art, .radio-eq, .radio-artist, .radio-progress { display: none; }
+  .radio-track { font-size: 10.5px; }
+  .radio-btn { width: 26px; height: 26px; }
+  .radio-btn-main { width: 30px; height: 30px; }
+  .hud-bottom-left {
+    display: block; left: calc(8px + env(safe-area-inset-left));
+    bottom: calc(60px + env(safe-area-inset-bottom)); /* 12px above radio */
+    max-width: 118px;
+  }
+  .stamina-card { width: 118px; height: 32px; padding: 5px 8px; }
+  .quit-button, .game-screen.party-mode .quit-button {
+    left: auto; right: calc(8px + env(safe-area-inset-right));
+    top: auto; bottom: calc(8px + env(safe-area-inset-bottom));
+    width: 72px; height: 40px; min-height: 40px; padding: 0; font-size: 11px;
+  }
+  .touch-controls {
+    display: block; position: absolute; inset: auto 0 0 0; height: 0;
+    pointer-events: none; z-index: 6;
+  }
+  .virtual-stick {
+    left: calc(12px + env(safe-area-inset-left));
+    bottom: calc(104px + env(safe-area-inset-bottom)); /* 12px above stamina */
+    width: 96px; height: 96px; pointer-events: auto; touch-action: none;
+  }
+  .virtual-stick::after { inset: 24px; }
+  .stick-knob { width: 44px; height: 44px; margin: -22px 0 0 -22px; }
+  .touch-main-actions {
+    right: calc(10px + env(safe-area-inset-right));
+    bottom: calc(104px + env(safe-area-inset-bottom));
+    display: grid; grid-template-columns: repeat(2, 58px); gap: 6px;
+    pointer-events: auto;
+  }
+  .touch-action-stack {
+    right: calc(138px + env(safe-area-inset-right));
+    bottom: calc(104px + env(safe-area-inset-bottom));
+    display: flex; flex-direction: column; gap: 6px; pointer-events: auto;
+  }
+  .touch-button, .touch-interact {
+    min-width: 58px; height: 46px; padding: 0 6px; font-size: 11px;
+  }
+  .emote-bar {
+    left: auto; right: calc(10px + env(safe-area-inset-right));
+    bottom: calc(214px + env(safe-area-inset-bottom)); /* 12px above touch */
+    transform: none; height: 44px; padding: 4px;
+    max-width: calc(100vw - 20px);
+  }
+  .emote-btn { height: 34px; padding: 0 9px; }
+  .emote-label, .emote-btn kbd { display: none; }
+  .emote-icon { font-size: 17px; }
+  .chat-dock {
+    left: calc(10px + env(safe-area-inset-left));
+    bottom: calc(270px + env(safe-area-inset-bottom)); /* 12px above emotes */
+    width: min(360px, calc(100vw - 20px));
+  }
+  .chat-feed { max-height: 96px; }
+  .chat-message { font-size: 12.5px; padding: 5px 9px; }
+  .chat-dock .chat-bar { height: 46px; }
+  .chat-input { font-size: 16px; /* stops iOS zoom on focus */ }
+  .toast {
+    top: auto; bottom: calc(270px + env(safe-area-inset-bottom));
+    max-width: calc(100vw - 24px); font-size: 12px; padding: 9px 14px;
+  }
+  .game-screen.party-mode .toast {
+    bottom: calc(432px + env(safe-area-inset-bottom)); /* above chat dock */
+  }
+  .scooter-pill { bottom: calc(270px + env(safe-area-inset-bottom)); }
+}
+
+/* --- Landscape phones / short coarse screens (<=900px wide, <=500px tall):
+   same columns compressed; minimap column shrinks so emotes clear it. --- */
+@media (max-height: 560px) { body { min-height: 0; } }
+@media (max-width: 900px) and (max-height: 500px) and (pointer: coarse) {
+  .hud-top {
+    grid-template-columns: 1fr auto; gap: 6px;
+    padding: calc(6px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-right)) 0 calc(8px + env(safe-area-inset-left));
+  }
+  .hud-brand { display: none; }
+  .objective-card { justify-self: stretch; max-width: none; padding: 5px 9px; }
+  .objective-card small, .timer-card small { display: none; }
+  .objective-card strong { font-size: 13px; }
+  .objective-card span { font-size: 10px; }
+  .timer-card { padding: 5px 9px; }
+  .timer-card strong { font-size: 17px; }
+  .timer-card span { font-size: 8px; }
+  .hud-right {
+    top: calc(62px + env(safe-area-inset-top));
+    right: calc(8px + env(safe-area-inset-right)); width: 88px; gap: 4px;
+  }
+  .map-card { padding: 4px; pointer-events: auto; }
+  .map-card .map-heading, .map-card .map-legend { display: none; }
+  .map-card.map-expanded {
+    width: min(40vw, 160px); margin-left: calc(88px - min(40vw, 160px));
+  }
+  .hud-right:has(.map-expanded) .kisko-card { display: none; }
+  .kisko-card { padding: 4px 7px; }
+  .kisko-card .map-heading span { display: none; }
+  .kisko-card .map-heading { margin: 0; justify-content: flex-end; font-size: 10px; }
+  .kisko-card strong { font-size: 10px; margin-top: 1px; }
+  .kisko-card .kisko-bottom { font-size: 8px; }
+  .kisko-card kbd { display: none; }
+  .detection-pill {
+    top: calc(62px + env(safe-area-inset-top));
+    left: calc(8px + env(safe-area-inset-left)); transform: none;
+    height: 26px; padding: 4px 10px; font-size: 10.5px; gap: 6px;
+    max-width: 220px;
+  }
+  .detection-track { width: 42px; height: 5px; }
+  .radio-pill {
+    left: calc(8px + env(safe-area-inset-left)); right: auto;
+    bottom: calc(8px + env(safe-area-inset-bottom));
+    width: min(212px, calc(100vw - 108px));
+    height: 38px; min-height: 38px; padding: 4px 8px 4px 5px; gap: 5px;
+  }
+  .radio-art, .radio-eq { display: none; }
+  .radio-track { font-size: 10.5px; }
+  .radio-artist { font-size: 9px; }
+  .radio-btn { width: 24px; height: 24px; }
+  .radio-btn-main { width: 28px; height: 28px; }
+  .hud-bottom-left {
+    display: block; left: calc(8px + env(safe-area-inset-left));
+    bottom: calc(58px + env(safe-area-inset-bottom)); /* 12px above radio */
+    max-width: 118px;
+  }
+  .stamina-card { width: 118px; height: 30px; padding: 4px 8px; }
+  .quit-button, .game-screen.party-mode .quit-button {
+    left: auto; right: calc(8px + env(safe-area-inset-right));
+    top: auto; bottom: calc(8px + env(safe-area-inset-bottom));
+    width: 72px; height: 38px; min-height: 38px; padding: 0; font-size: 11px;
+  }
+  .touch-controls {
+    display: block; position: absolute; inset: auto 0 0 0; height: 0;
+    pointer-events: none; z-index: 6;
+  }
+  .virtual-stick {
+    left: calc(12px + env(safe-area-inset-left));
+    bottom: calc(100px + env(safe-area-inset-bottom)); /* 12px above stamina */
+    width: 84px; height: 84px; pointer-events: auto; touch-action: none;
+  }
+  .virtual-stick::after { inset: 21px; }
+  .stick-knob { width: 40px; height: 40px; margin: -20px 0 0 -20px; }
+  .touch-main-actions {
+    right: calc(10px + env(safe-area-inset-right));
+    bottom: calc(58px + env(safe-area-inset-bottom)); /* 12px above EXIT */
+    display: grid; grid-template-columns: repeat(2, 58px); gap: 6px;
+    pointer-events: auto;
+  }
+  .touch-action-stack {
+    right: calc(138px + env(safe-area-inset-right));
+    bottom: calc(58px + env(safe-area-inset-bottom));
+    display: flex; flex-direction: column; gap: 6px; pointer-events: auto;
+  }
+  .touch-button, .touch-interact {
+    min-width: 58px; height: 42px; padding: 0 6px; font-size: 11px;
+  }
+  .emote-bar {
+    left: auto; right: calc(10px + env(safe-area-inset-right));
+    bottom: calc(160px + env(safe-area-inset-bottom)); /* 12px above touch */
+    transform: none; height: 42px; padding: 4px;
+    max-width: calc(100vw - 126px); /* left edge clears joystick */
+  }
+  .emote-btn { height: 32px; padding: 0 8px; }
+  .emote-label, .emote-btn kbd { display: none; }
+  .emote-icon { font-size: 16px; }
+  .chat-dock {
+    left: calc(10px + env(safe-area-inset-left));
+    bottom: calc(214px + env(safe-area-inset-bottom)); /* 12px above emotes */
+    width: min(340px, calc(100vw - 20px));
+  }
+  .chat-feed { max-height: min(62px, max(28px, calc(100vh - 348px))); }
+  .chat-message { font-size: 12px; padding: 4px 9px; }
+  .chat-dock .chat-bar { height: 44px; }
+  .chat-input { font-size: 16px; }
+  .toast, .game-screen.party-mode .toast {
+    top: calc(54px + env(safe-area-inset-top)); bottom: auto;
+    max-width: min(340px, calc(100vw - 420px)); /* between detection + minimap */
+    font-size: 12px; padding: 8px 14px;
+  }
+  .scooter-pill { bottom: calc(214px + env(safe-area-inset-bottom)); }
+}

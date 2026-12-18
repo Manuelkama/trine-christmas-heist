@@ -66,8 +66,8 @@ describe('v0.27.0 map verification', () => {
     return best;
   };
 
-  it('is version 0.30.0', () => {
-    expect(GAME_CONFIG.version).toBe('0.30.0');
+  it('is version 0.34.0', () => {
+    expect(GAME_CONFIG.version).toBe('0.34.0');
   });
 
   it('names the campus road Thunder Drive, Park Avenue only east of College', () => {

@@ -1,3 +1,5 @@
+import { emoteForKey } from './emotes.js';
+
 export class InputController {
   constructor(canvas, controls = {}) {
     this.canvas = canvas;
@@ -14,11 +16,13 @@ export class InputController {
     this.interactRequested = false;
     this.abilityRequested = false;
     this.cyclePowerRequested = false;
+    this.emoteRequested = null;
     this.sprintButton = false;
     this.disposed = false;
     this.controlListeners = [];
 
     this.onKeyDown = (event) => {
+      if (event.target?.closest?.('input, textarea, [contenteditable]')) return; // typing chat
       const key = event.key.toLowerCase();
       if (['w', 'a', 's', 'd', ' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) event.preventDefault();
       this.keys.add(key);
@@ -28,8 +32,10 @@ export class InputController {
       if (key === 'r') this.cyclePowerRequested = true;
       if (key === ' ') this.jumpRequested = true;
       if (key === 'c') this.crouchToggle = !this.crouchToggle;
+      const emote = emoteForKey(key); // keys 1-8
+      if (emote) this.emoteRequested = emote;
     };
-    this.onKeyUp = (event) => this.keys.delete(event.key.toLowerCase());
+    this.onKeyUp = (event) => { if (!event.target?.closest?.('input, textarea, [contenteditable]')) this.keys.delete(event.key.toLowerCase()); };
     this.onPointerDown = (event) => {
       if (event.pointerType === 'mouse' && event.button !== 0) return;
       if (this.dragging) return; // keep the first finger
@@ -166,11 +172,14 @@ export class InputController {
       ability: this.abilityRequested,
       cyclePower: this.cyclePowerRequested,
       jump: this.jumpRequested,
+      emote: this.emoteRequested,
     };
     this.interactRequested = false;
     this.abilityRequested = false;
     this.cyclePowerRequested = false;
+    this.emoteRequested = null;
     this.jumpRequested = false;
+    this.emoteRequested = null;
     return actions;
   }
 

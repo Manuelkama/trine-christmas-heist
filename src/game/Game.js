@@ -8,6 +8,12 @@ import { buildNavGrid, findPath, navLineClear } from './nav.js';
 import { InputController } from './input.js';
 import { createSnowfall, attachTreeGlow, attachShrineGlow, createWindowShatter } from './effects.js';
 import { createScooters, drainBattery, canRide, SCOOTER_SPEED, SCOOTER_DECK_HEIGHT, SCOOTER_MOUNT_RADIUS } from './scooters.js';
+import {
+  createPartyInterior, createChatBubble, sanitizeChat, danceState,
+  PARTY_CENTER, PARTY_ROOM, PARTY_SPAWN, PARTY_EXIT, isOnDanceFloor, isPartyBlocked,
+} from './party.js';
+import { sanitizeEmote, activeEmote, emoteBubble } from './emotes.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
@@ -184,7 +190,7 @@ function polygonEdgePoint(poly, fraction) {
 }
 
 export class Game {
-  constructor({ mount, mode = 'christmas-heist', character = 'heister', room = null, onHudUpdate = () => {}, onToast = () => {}, onGameComplete = () => {} }) {
+  constructor({ mount, mode = 'christmas-heist', character = 'heister', room = null, onHudUpdate = () => {}, onToast = () => {}, onGameComplete = () => {}, onExitParty = () => {} }) {
     this.character = character;
     this.room = room;
     this.remotePlayers = new Map();
@@ -194,6 +200,11 @@ export class Game {
     this.onHudUpdate = onHudUpdate;
     this.onToast = onToast;
     this.onGameComplete = onGameComplete;
+    this.onExitParty = onExitParty;
+    this.isParty = mode === 'depot-party';
+    this.dancing = false;
+    this.emote = null;
+    this.emoteSeq = 0;
     this.running = false;
     this.disposed = false;
     this.elapsed = 0;
@@ -212,6 +223,11 @@ export class Game {
     this.activePowerName = '';
     this.inventory = [];
     this.lastHudAt = 0;
+    this.qualityScale = 1;
+    this.frameTimeEmaMs = 16.7;
+    this.qualityTimer = 0;
+    this.lastLabelAt = -1;
+    this.lastPartyUpdateAt = -1;
     this.clock = new THREE.Clock();
     this.tempVector = new THREE.Vector3();
 
@@ -236,9 +252,11 @@ export class Game {
     // far better depth precision for roads/decals than 0.1/3200 did.
     this.camera = new THREE.PerspectiveCamera(58, width / height, 0.25, 1800);
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, stencil: false, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(pixelRatioFor(width, height));
+    this.basePixelRatio = pixelRatioFor(width, height);
+    this.renderer.setPixelRatio(this.basePixelRatio);
     this.renderer.setSize(width, height);
-    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.enabled = !this.isParty; // interior lights carry the party; no campus sun pass
+    this.renderer.shadowMap.autoUpdate = !this.isParty;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -413,6 +431,82 @@ export class Game {
     this.scene.add(this.snowfall.points);
     this.treeGlow = attachTreeGlow(this.tree);
     this.shrineGlows = this.shrines.map((s, i) => attachShrineGlow(s.group, i));
+    if (this.isParty && this.party) {
+      // The enclosed interior sits below campus; rendering 3.5k campus
+      // drawables through the floor was pure lag. Keep only party/player/
+      // lights. Remote avatars are added later and remain visible.
+      for (const child of [...this.scene.children]) {
+        if (child !== this.party.group && child !== this.playerGroup && !child.isLight) child.visible = false;
+      }
+      // Freeze static party furniture/walls; NPCs/DJ/disco/beams/screen stay dynamic.
+      const dynamicRoots = new Set([this.party.dj?.group, this.party.screen]);
+      const npcGroups = [];
+      for (const value of Object.values(this.party.npcs || {})) {
+        for (const npc of (Array.isArray(value) ? value : [value])) {
+          if (npc?.group) npcGroups.push(npc.group);
+          else if (npc?.player?.group) npcGroups.push(npc.player.group);
+        }
+      }
+      npcGroups.forEach((g) => dynamicRoots.add(g));
+      const isDynamic = (obj) => { let o = obj; while (o) { if (dynamicRoots.has(o) || o.userData?.spin) return true; o = o.parent; } return false; };
+      let frozenPartyObjects = 0;
+      const mergeBuckets = new Map();
+      this.party.group.updateMatrixWorld(true);
+      this.party.group.traverse((obj) => {
+        if ((obj.isMesh || obj.isSprite) && !isDynamic(obj)) {
+          obj.updateMatrix(); obj.matrixAutoUpdate = false; frozenPartyObjects += 1;
+          const material = Array.isArray(obj.material) ? null : obj.material;
+          if (obj.isMesh && material && !material.transparent
+            && !(material.emissive?.getHex?.() && material.emissiveIntensity > 0.2) && obj.geometry?.attributes?.position) {
+            const attrs = Object.keys(obj.geometry.attributes).sort().join(',');
+            const vertexColor = material.isMeshStandardMaterial && !material.map && !material.emissiveMap
+              && !(material.emissive?.getHex?.() && material.emissiveIntensity > 0.05);
+            const matKey = vertexColor
+              ? `vertex:${Math.round((material.roughness || 0) * 4)}:${Math.round((material.metalness || 0) * 4)}:${material.side}:${material.flatShading ? 1 : 0}`
+              : [material.type, material.color?.getHexString?.() || '', material.map?.uuid || '',
+                material.roughness, material.metalness, material.emissive?.getHexString?.() || '',
+                material.emissiveIntensity, material.side, material.flatShading ? 1 : 0].join(':');
+            const key = `${matKey}|${attrs}|${obj.castShadow ? 1 : 0}${obj.receiveShadow ? 1 : 0}`;
+            if (!mergeBuckets.has(key)) mergeBuckets.set(key, { material, vertexColor, cast: obj.castShadow, receive: obj.receiveShadow, items: [] });
+            mergeBuckets.get(key).items.push(obj);
+          }
+        }
+      });
+      this.frozenPartyObjects = frozenPartyObjects;
+      // Merge static party furniture/walls by material: ~1k small meshes
+      // become a few dozen draw calls. Originals hidden, colliders unchanged.
+      this.mergedPartyMeshes = 0; this.mergedPartySources = 0;
+      for (const bucket of mergeBuckets.values()) {
+        if (bucket.items.length < 3) continue;
+        try {
+          const geometries = bucket.items.map((obj) => {
+            let geometry = obj.geometry.clone(); if (geometry.index) geometry = geometry.toNonIndexed(); geometry.applyMatrix4(obj.matrixWorld);
+            if (bucket.vertexColor) {
+              const count = geometry.attributes.position.count;
+              const colors = new Float32Array(count * 3);
+              const color = obj.material.color || new THREE.Color('#ffffff');
+              for (let i = 0; i < count; i += 1) { colors[i * 3] = color.r; colors[i * 3 + 1] = color.g; colors[i * 3 + 2] = color.b; }
+              geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            }
+            return geometry;
+          });
+          const merged = mergeGeometries(geometries, false);
+          geometries.forEach((g) => g.dispose());
+          if (!merged) continue;
+          const meshMaterial = bucket.vertexColor
+            ? new THREE.MeshStandardMaterial({ vertexColors: true, roughness: bucket.material.roughness, metalness: bucket.material.metalness, side: bucket.material.side, flatShading: bucket.material.flatShading })
+            : bucket.material;
+          const mesh = new THREE.Mesh(merged, meshMaterial);
+          mesh.castShadow = bucket.cast; mesh.receiveShadow = bucket.receive;
+          mesh.matrixAutoUpdate = false; mesh.updateMatrix();
+          this.party.group.add(mesh);
+          bucket.items.forEach((obj) => { obj.visible = false; });
+          this.mergedPartyMeshes += 1; this.mergedPartySources += bucket.items.length;
+        } catch { /* keep originals on any merge mismatch */ }
+      }
+      this.scene.background = new THREE.Color('#120d1d');
+      this.scene.fog = null;
+    }
     this.minimap = document.querySelector('#minimap');
     this.mapContext = this.minimap?.getContext('2d');
     this.onResize = () => this.resize();
@@ -474,6 +568,7 @@ export class Game {
       artifact: 'Grab the artifact and extract it past security.',
       traitor: 'Finish 5 tasks. Dodge the traitor.',
       'team-tag': 'Tag 10 opponents at the stadium.',
+      'depot-party': 'DJ GLENN is on! Stand still to dance, keys 1-8 for emotes, type below to chat.',
     };
     this.onToast(startToasts[this.mode] || startToasts['christmas-heist']);
     if (this.mode === 'window-panic' && !this.shootBound) {
@@ -487,11 +582,13 @@ export class Game {
 
   frame() {
     if (!this.running || this.disposed) return;
-    const delta = Math.min(this.clock.getDelta(), 0.05);
+    const rawDelta = this.clock.getDelta();
+    const delta = Math.min(rawDelta, 0.05);
+    this.adaptQuality(rawDelta);
     this.elapsed += delta;
     this.timeRemaining = Math.max(0, this.timeRemaining - delta);
     this.radarClock += delta;
-    if (this.radarClock >= GAME_CONFIG.radarIntervalSeconds) {
+    if (!this.isParty && this.radarClock >= GAME_CONFIG.radarIntervalSeconds) {
       this.radarClock = 0;
       this.radarRemaining = GAME_CONFIG.radarRevealSeconds;
       this.onToast('RADAR PULSE — signals revealed for 3 seconds.');
@@ -499,29 +596,35 @@ export class Game {
     this.radarRemaining = Math.max(0, this.radarRemaining - delta);
 
     this.handleInput(delta);
-    this.playerGroup.position.y = heightAt(this.playerGroup.position.x, this.playerGroup.position.z)
+    this.playerGroup.position.y = (this.isParty && this.party
+      ? this.party.groundYAt(this.playerGroup.position.x, this.playerGroup.position.z)
+      : heightAt(this.playerGroup.position.x, this.playerGroup.position.z))
       + (this.jumpHeight || 0)
       + (this.ridingScooter ? SCOOTER_DECK_HEIGHT : 0);
     if (this.mode === 'christmas-heist' || this.mode === 'artifact' || this.mode === 'traitor') this.updateGuards(delta);
+    if (this.isParty) this.updateParty(delta);
+    else this.chatBubble?.update(this.elapsed);
     this.updateMode(delta);
     this.updateShrines(delta);
     this.updateTree(delta);
     this.interact(true); // simple: walking into things picks them up
     this.updateGuideBeam();
     this.syncMultiplayer();
-    this.snowfall.update(delta, this.elapsed, this.playerGroup.position);
-    this.treeGlow.update(this.elapsed);
-    this.shrineGlows.forEach((glow, i) => { if (!this.shrinePositions[i].collected) glow.update(this.elapsed); });
+    if (!this.isParty) {
+      this.snowfall.update(delta, this.elapsed, this.playerGroup.position);
+      this.treeGlow.update(this.elapsed);
+      this.shrineGlows.forEach((glow, i) => { if (!this.shrinePositions[i].collected) glow.update(this.elapsed); });
+    }
     this.updateCamera(delta);
     if (this.composer) this.composer.render();
     else this.renderer.render(this.scene, this.camera);
-    if (this.elapsed - (this.lastMinimapAt || 0) > 0.12) {
+    if (!this.isParty && this.elapsed - (this.lastMinimapAt || 0) > 0.12) {
       this.lastMinimapAt = this.elapsed;
       try { this.drawMinimap(); } catch (error) { console.warn('Minimap skipped', error); }
     }
 
     if (this.elapsed - this.lastHudAt > 0.12) this.emitHud();
-    if (this.timeRemaining <= 0 && !this.completed) {
+    if (!this.isParty && this.timeRemaining <= 0 && !this.completed) {
       this.running = false;
       this.renderer.setAnimationLoop(null);
       this.onToast('Time expired.');
@@ -544,6 +647,7 @@ export class Game {
     if (actions.interact) this.interact();
     if (actions.cyclePower) this.cyclePower();
     if (actions.ability) this.activatePower();
+    if (actions.emote) this.playEmote(actions.emote);
 
     let forwardX = Math.sin(this.cameraYaw);
     let forwardZ = -Math.cos(this.cameraYaw);
@@ -611,7 +715,13 @@ export class Game {
     this.playerMoving = velMag > 0.4;
     if (riding) this.playerSprinting = velMag > 5; // FOV kick + guard noise at speed
     // Standing on the deck: idle pose, no run cycle, no crouch.
-    this.player.updateAnimation(this.elapsed, !riding && velMag > 0.4, sprinting || sliding, crouching || sliding);
+    if (velMag > 0.4) this.emote = null; // moving cancels an emote
+    const currentEmote = activeEmote(this.emote, this.elapsed);
+    if (!currentEmote) this.emote = null;
+    this.dancing = !currentEmote && danceState({
+      inParty: this.isParty, moving: velMag > 0.4, crouching, riding,
+    });
+    this.player.updateAnimation(this.elapsed, !riding && velMag > 0.4, sprinting || sliding, crouching || sliding, this.dancing, currentEmote);
     this.updateScooter(delta, velMag);
 
     // Real jump arc with gravity instead of a fixed hop.
@@ -631,6 +741,12 @@ export class Game {
 
   // Buildings collide as their real footprint polygons (v0.4.0), not boxes.
   pointBlocked(x, z, radius, ignoreGhost = false, minPropRadius = 0) {
+    if (this.isParty && this.party) {
+      // Interior collision: full perimeter walls + furniture only (the
+      // Depot footprint itself would otherwise block the whole room).
+      // Checked before the ghost power: no phasing through party walls.
+      return isPartyBlocked(x, z, radius, this.party.colliders);
+    }
     if (!ignoreGhost && this.ghostUntil > this.elapsed) return false; // ghost power phases through
     for (const prop of this.propColliders) {
       if (prop.r < minPropRadius) continue;
@@ -666,6 +782,29 @@ export class Game {
   }
 
   tryMove(nextX, nextZ) {
+    // Party: substep so a fast slide / low-fps frame can never tunnel
+    // through a wall or furniture collider in one step.
+    if (this.isParty && this.party) {
+      const dx = nextX - this.playerGroup.position.x;
+      const dz = nextZ - this.playerGroup.position.z;
+      const steps = Math.max(1, Math.ceil(Math.hypot(dx, dz) / 0.08));
+      for (let i = 1; i <= steps; i += 1) {
+        this.tryMoveStep(
+          this.playerGroup.position.x + (dx / steps),
+          this.playerGroup.position.z + (dz / steps),
+        );
+      }
+      // Hard clamp inside the room as a final guarantee.
+      this.playerGroup.position.x = clamp(this.playerGroup.position.x,
+        PARTY_ROOM.minX + 0.83, PARTY_ROOM.maxX - 0.83);
+      this.playerGroup.position.z = clamp(this.playerGroup.position.z,
+        PARTY_ROOM.minZ + 0.83, PARTY_ROOM.maxZ - 0.83);
+      return;
+    }
+    this.tryMoveStep(nextX, nextZ);
+  }
+
+  tryMoveStep(nextX, nextZ) {
     const radius = this.ridingScooter ? 0.55 : 0.48;
     const boundary = GAME_CONFIG.world.boundary - radius;
     const depthBoundary = GAME_CONFIG.world.depthBoundary - radius;
@@ -700,7 +839,7 @@ export class Game {
       this.sun.position.copy(centre).add(SUN_OFFSET);
       this.sun.target.updateMatrixWorld();
     }
-    const distance = 7.2;
+    const distance = this.isParty ? 4.6 : 7.2;
     const targetHeight = 1.35;
     const horizontalDistance = Math.cos(this.cameraPitch) * distance;
     const desired = new THREE.Vector3(
@@ -712,8 +851,15 @@ export class Game {
     // Never let the camera sink through the floor (pitching down on a
     // slope used to bury it): keep it at least 0.6 m above the terrain
     // under the camera itself, every frame.
-    const cameraFloorY = heightAt(this.camera.position.x, this.camera.position.z) + 0.6;
+    const cameraFloorY = (this.isParty && this.party ? this.party.floorY
+      : heightAt(this.camera.position.x, this.camera.position.z)) + 0.6;
     if (this.camera.position.y < cameraFloorY) this.camera.position.y = cameraFloorY;
+    if (this.isParty && this.party) {
+      // Keep the camera inside the bar (no clipping through walls/ceiling).
+      this.camera.position.x = clamp(this.camera.position.x, PARTY_ROOM.minX + 0.4, PARTY_ROOM.maxX - 0.4);
+      this.camera.position.z = clamp(this.camera.position.z, PARTY_ROOM.minZ + 0.4, PARTY_ROOM.maxZ - 0.4);
+      this.camera.position.y = Math.min(this.camera.position.y, this.party.floorY + PARTY_ROOM.height - 0.35);
+    }
     this.tempVector.set(playerPosition.x, playerPosition.y + targetHeight, playerPosition.z);
     this.camera.lookAt(this.tempVector);
     if (this.skyDome) {
@@ -723,6 +869,7 @@ export class Game {
       this.skyDome.position.copy(this.camera.position);
       this.skyDome.updateMatrix();
     }
+    if (!this.isParty && this.elapsed - this.lastLabelAt > 0.25) { this.lastLabelAt = this.elapsed;
     // Keep only the five nearest campus labels visible to prevent text
     // clutter in dense areas; lot numbers are exempt so "LOT 12" is not
     // crowded out by building labels in the academic core.
@@ -736,10 +883,20 @@ export class Game {
     ];
     const visibleLabels = new Set(nearbyLabels.map((entry) => entry.item));
     for (const item of this.locationLabels) item.sprite.visible = visibleLabels.has(item);
+    }
   }
 
   interact(auto = false) {
     const position = this.playerGroup.position;
+    if (this.isParty) {
+      if (Math.hypot(position.x - PARTY_EXIT.x, position.z - PARTY_EXIT.z) < 1.6) {
+        this.onToast('Leaving the Depot Grill party.');
+        this.onExitParty();
+      } else if (!auto) {
+        this.onToast('Stand still to dance. Type below to chat. Exit door is by the DJ.');
+      }
+      return;
+    }
     if (!this.ridingScooter && this.tryMountScooter()) return;
     if ((this.mode === 'christmas-heist' || this.mode === 'artifact') && !this.isCarrying && distance2D(position, this.treeLocation) < GAME_CONFIG.interactionRadius + 1.8) {
       this.isCarrying = true;
@@ -1056,7 +1213,8 @@ export class Game {
     ctx.beginPath(); ctx.arc(tx, ty, 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     ctx.fillStyle = '#22303c';
     ctx.font = '700 17px -apple-system, Arial, sans-serif';
-    const goalLabel = this.mode === 'window-panic' ? 'WINDOW'
+    const goalLabel = this.isParty ? 'PARTY'
+      : this.mode === 'window-panic' ? 'WINDOW'
       : this.mode === 'hide-seek' ? 'STUDENT'
       : this.mode === 'infection' || this.mode === 'team-tag' ? 'TARGET'
       : this.mode === 'traitor' ? 'TASK'
@@ -1472,9 +1630,22 @@ export class Game {
     if (this.mode !== 'christmas-heist' && this.mode !== 'artifact' && this.mode !== 'traitor') {
       this.guards.forEach((guard) => { guard.group.visible = false; });
     }
+    if (this.isParty) {
+      // Depot Grill Party: interior inside the real Depot footprint,
+      // no timer pressure, no guards/tree/shrines, spawn on dance floor.
+      this.timeRemaining = 3600;
+      this.tree.visible = false; this.treeLabel.visible = false;
+      this.shrines.forEach((shrine) => { shrine.group.visible = false; });
+      this.party = createPartyInterior(this.scene, heightAt);
+      this.playerGroup.position.set(PARTY_SPAWN.x, this.party.groundYAt(PARTY_SPAWN.x, PARTY_SPAWN.z), PARTY_SPAWN.z);
+      this.spawnPoint = { ...PARTY_SPAWN };
+      this.cameraYaw = Math.PI; // face the DJ / dance floor
+      this.chatBubble = this.ensureChatBubble(this.playerGroup, this.chatBubble);
+    }
   }
 
   modeTarget() {
+    if (this.isParty) return { ...PARTY_CENTER };
     if (this.mode === 'window-panic' && this.windowTargets) {
       const alive = this.windowTargets.filter((t) => !t.destroyed);
       if (!alive.length) return DELIVERY_POINT;
@@ -1502,6 +1673,12 @@ export class Game {
     const target = this.modeTarget();
     const dist = Math.round(Math.hypot(target.x - p.x, target.z - p.z));
     switch (this.mode) {
+      case 'depot-party': return {
+        title: 'DEPOT GRILL PARTY',
+        detail: this.dancing
+          ? (isOnDanceFloor(p.x, p.z) ? 'Dancing with DJ GLENN · keys 1-8 emotes · type to chat' : 'Dancing · keys 1-8 emotes · exit by DJ GLENN')
+          : 'Stand still to dance · keys 1-8 emotes · type below to chat',
+      };
       case 'hide-seek': return { title: 'FIND THE STUDENTS', detail: `${this.modeScore} / ${this.modeGoal} found · nearest ${dist} m — follow the arrow` };
       case 'infection': return { title: 'TAG EVERYONE', detail: `${this.modeScore} / ${this.modeGoal} infected · nearest ${dist} m — follow the arrow` };
       case 'artifact': return { title: this.isCarrying ? 'EXTRACT THE ARTIFACT' : 'GRAB THE ARTIFACT', detail: `${dist} m — follow the arrow` };
@@ -1531,6 +1708,7 @@ export class Game {
   }
 
   updateMode(delta) {
+    if (this.isParty) return;
     if (this.mode === 'window-panic') {
       this.shatters = (this.shatters || []).filter((s) => s.update(delta));
       // Windows stay fixed on their facades (spinning made them edge-on
@@ -1808,12 +1986,21 @@ export class Game {
         sprinting: this.playerSprinting,
         crouching: this.playerCrouching,
         riding: Boolean(this.ridingScooter),
+        dancing: Boolean(this.dancing),
+        emote: activeEmote(this.emote, this.elapsed)?.id || null,
+        emoteSeq: this.emoteSeq,
+        mode: this.mode,
       });
     }
     for (const remote of this.remotePlayers.values()) {
       remote.avatar.group.position.lerp(remote.targetPosition, 0.35);
       remote.avatar.group.rotation.y = remote.targetRotationY;
-      remote.avatar.updateAnimation(this.elapsed, remote.moving, remote.sprinting, remote.crouching);
+      if (remote.moving) remote.emote = null;
+      const remoteEmote = activeEmote(remote.emote, this.elapsed);
+      if (!remoteEmote) remote.emote = null;
+      remote.avatar.updateAnimation(this.elapsed, remote.moving, remote.sprinting, remote.crouching,
+        !remoteEmote && (Boolean(remote.dancing) || (this.isParty && !remote.moving)), remoteEmote);
+      remote.chatBubble?.update(this.elapsed);
     }
   }
 
@@ -1821,7 +2008,7 @@ export class Game {
     if (!data || !data.id || data.id === this.room?.localId) return;
     let remote = this.remotePlayers.get(data.id);
     if (!remote) {
-      const avatar = createPlayer(this.scene, data.character || 'heister');
+      const avatar = createPlayer(this.scene, data.character === 'blondie' ? 'heister' : (data.character || 'heister'));
       remote = {
         avatar,
         targetPosition: new THREE.Vector3(data.x, data.y, data.z),
@@ -1833,11 +2020,87 @@ export class Game {
       this.onToast('A friend joined your campus.');
     }
     remote.targetPosition.set(data.x, data.y, data.z);
+    if (this.isParty && this.party) {
+      // Remote soles on the party floor too (never below it).
+      const ground = this.party.groundYAt(data.x, data.z);
+      if (remote.targetPosition.y < ground) remote.targetPosition.y = ground;
+    }
     remote.targetRotationY = data.rotationY || 0;
     remote.moving = Boolean(data.moving);
     remote.sprinting = Boolean(data.sprinting);
     remote.crouching = Boolean(data.crouching);
     remote.riding = Boolean(data.riding);
+    remote.dancing = Boolean(data.dancing);
+    const remoteEmoteId = sanitizeEmote(data.emote);
+    const remoteSeq = Number.isFinite(data.emoteSeq) ? data.emoteSeq : 0;
+    if (remoteEmoteId && remoteSeq !== remote.emoteSeq) {
+      remote.emote = { id: remoteEmoteId, startedAt: this.elapsed };
+      if (!remote.chatBubble) {
+        remote.chatBubble = this.ensureChatBubble(remote.avatar.group, remote.chatBubble);
+      }
+      remote.chatBubble.show(emoteBubble(remoteEmoteId), this.elapsed, 1.8);
+    }
+    remote.emoteSeq = remoteSeq;
+    if (!remote.chatBubble) {
+      remote.chatBubble = this.ensureChatBubble(remote.avatar.group, remote.chatBubble);
+    }
+  }
+
+  // Emotes (v0.32.0): keys 1-8 / tap bar, all modes. Synced by id +
+  // sequence in the state stream; moving cancels; bubble shows label.
+  playEmote(id) {
+    const clean = sanitizeEmote(id);
+    if (!clean || this.ridingScooter) return false;
+    this.emote = { id: clean, startedAt: this.elapsed };
+    this.emoteSeq += 1;
+    if (!this.chatBubble) {
+      this.chatBubble = this.ensureChatBubble(this.playerGroup, this.chatBubble);
+    }
+    this.chatBubble.show(emoteBubble(clean), this.elapsed, 1.8);
+    this.emitHud(true);
+    return true;
+  }
+
+  // Party chat: own bubble + relay to room (host forwards to guests).
+  sendChat(value) {
+    const text = sanitizeChat(value);
+    if (!text) return false;
+    if (!this.chatBubble) {
+      this.chatBubble = this.ensureChatBubble(this.playerGroup, this.chatBubble);
+    }
+    this.chatBubble.show(text, this.elapsed);
+    this.room?.sendChat?.(text, 'You');
+    return { type: 'chat', id: this.room?.localId || 'you', name: 'You', text, own: true };
+  }
+
+  applyRemoteChat(data) {
+    if (!data || !data.id || data.id === this.room?.localId) return false;
+    const remote = this.remotePlayers.get(data.id);
+    if (!remote) return false; // avatar arrives via state sync moments later
+    if (!remote.chatBubble) {
+      remote.chatBubble = this.ensureChatBubble(remote.avatar.group, remote.chatBubble);
+    }
+    return remote.chatBubble.show(data.text, this.elapsed);
+  }
+
+  updateParty(delta) {
+    // NPC/DJ/light animation at 30 Hz is visually smooth and halves
+    // party CPU on phones; player/camera/chat stay every frame.
+    if (this.elapsed - this.lastPartyUpdateAt >= 1 / 30) {
+      this.lastPartyUpdateAt = this.elapsed;
+      this.party?.update(this.elapsed);
+    }
+    this.chatBubble?.update(this.elapsed);
+    // Walk into the exit door to leave (checked here too so auto-interact
+    // timing cannot miss it while dancing at the door).
+    const p = this.playerGroup.position;
+    if (Math.hypot(p.x - PARTY_EXIT.x, p.z - PARTY_EXIT.z) < 1.1 && !this.partyExitArmed) {
+      this.partyExitArmed = true;
+      this.onToast('Leaving the Depot Grill party.');
+      this.onExitParty();
+    }
+    if (Math.hypot(p.x - PARTY_EXIT.x, p.z - PARTY_EXIT.z) > 3) this.partyExitArmed = false;
+    void delta;
   }
 
   removeRemotePlayer(id) {
@@ -1889,7 +2152,53 @@ export class Game {
       modeScore: this.modeScore,
       modeGoal: this.modeGoal,
       scooterBattery: this.ridingScooter ? Math.ceil(this.ridingScooter.battery) : null,
+      party: this.isParty,
+      dancing: this.dancing,
+      emote: activeEmote(this.emote, this.elapsed)?.id || null,
     });
+  }
+
+  adaptQuality(rawDelta) {
+    if (!(rawDelta > 0) || rawDelta > 0.25) return;
+    const ms = rawDelta * 1000;
+    this.frameTimeEmaMs += (ms - this.frameTimeEmaMs) * 0.05;
+    this.qualityTimer += rawDelta;
+    if (this.qualityTimer < 2) return;
+    this.qualityTimer = 0;
+    let next = this.qualityScale;
+    if (this.frameTimeEmaMs > 20) next = Math.max(0.62, next - 0.12);
+    else if (this.frameTimeEmaMs > 17.5) next = Math.max(0.72, next - 0.06);
+    else if (this.frameTimeEmaMs < 12.5) next = Math.min(1, next + 0.05);
+    if (Math.abs(next - this.qualityScale) > 0.001) {
+      this.qualityScale = next;
+      this.renderer.setPixelRatio((this.basePixelRatio || 1) * next);
+      this.renderer.setSize(this.mount.clientWidth || window.innerWidth,
+        this.mount.clientHeight || window.innerHeight);
+    }
+  }
+
+  getPerformanceStats() {
+    return {
+      qualityScale: this.qualityScale,
+      pixelRatio: this.renderer?.getPixelRatio?.() || null,
+      frameTimeEmaMs: Math.round(this.frameTimeEmaMs * 10) / 10,
+      drawCalls: this.renderer?.info?.render?.calls || 0,
+      triangles: this.renderer?.info?.render?.triangles || 0,
+      partyCampusHidden: Boolean(this.isParty),
+      frozenPartyObjects: this.frozenPartyObjects || 0,
+      mergedPartyMeshes: this.mergedPartyMeshes || 0,
+      mergedPartySources: this.mergedPartySources || 0,
+    };
+  }
+
+  ensureChatBubble(ownerGroup, existing) {
+    const bubble = existing || createChatBubble();
+    if (!existing) ownerGroup.add(bubble.sprite);
+    bubble.sprite.renderOrder = 999;
+    bubble.sprite.material.depthTest = false;
+    bubble.sprite.material.depthWrite = false;
+    bubble.sprite.scale.set(3.8, 1.19, 1);
+    return bubble;
   }
 
   resize() {
@@ -1898,7 +2207,8 @@ export class Game {
     const height = this.mount.clientHeight || window.innerHeight;
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(pixelRatioFor(width, height));
+    this.basePixelRatio = pixelRatioFor(width, height);
+    this.renderer.setPixelRatio(this.basePixelRatio * this.qualityScale);
     this.renderer.setSize(width, height);
     this.composer?.setSize(width, height);
   }

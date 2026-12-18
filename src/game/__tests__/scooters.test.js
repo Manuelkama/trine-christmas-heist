@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
-  SCOOTER_SPEED, SCOOTER_BATTERY_SECONDS, drainBattery, canRide, mulberry32, roadEdgeDistance,
+  SCOOTER_SPEED, SCOOTER_BATTERY_SECONDS, SCOOTER_COUNT,
+  drainBattery, canRide, mulberry32, roadEdgeDistance, placeScooters,
 } from '../scooters.js';
-import { GAME_CONFIG } from '../config.js';
+import { CAMPUS_ROADS, DELIVERY_POINT, GAME_CONFIG, PLAYER_START, TREE_SPAWNS } from '../config.js';
+import { CAMPUS_LAND } from '../campus-data.js';
 
 describe('e-scooters', () => {
   it('is faster than sprinting', () => {
@@ -39,5 +41,36 @@ describe('e-scooters', () => {
     const roads = [{ cls: 'footway', width: 3, points: [[0, 0], [100, 0]] }];
     expect(roadEdgeDistance(roads, 50, 0)).toBeLessThan(0);
     expect(roadEdgeDistance(roads, 50, 5)).toBeGreaterThan(3);
+  });
+
+  it('parks every scooter sensibly: campus verge, off pavement, off lots/pitches/golf/forest', () => {
+    const inPoly = (x, z, poly) => {
+      let inside = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i, i += 1) {
+        const [xi, zi] = poly[i]; const [xj, zj] = poly[j];
+        if ((zi > z) !== (zj > z) && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+      }
+      return inside;
+    };
+    const noPark = new Set(['parking', 'pitch', 'stadium', 'fairway', 'green', 'tee', 'bunker', 'water', 'forest']);
+    const placed = placeScooters({
+      roads: CAMPUS_ROADS,
+      isBlocked: () => false,
+      heightAt: () => 0,
+      avoidPoints: [PLAYER_START, DELIVERY_POINT, ...TREE_SPAWNS],
+    });
+    expect(placed).toHaveLength(SCOOTER_COUNT);
+    for (const s of placed) {
+      expect(s.x).toBeGreaterThanOrEqual(-500);
+      expect(s.x).toBeLessThanOrEqual(520);
+      expect(s.z).toBeGreaterThanOrEqual(-475);
+      expect(s.z).toBeLessThanOrEqual(465);
+      expect(roadEdgeDistance(CAMPUS_ROADS, s.x, s.z)).toBeGreaterThanOrEqual(0.85);
+      const badLand = CAMPUS_LAND.filter((l) => noPark.has(l.kind) && inPoly(s.x, s.z, l.poly));
+      expect(badLand).toHaveLength(0);
+      for (const p of [PLAYER_START, DELIVERY_POINT, ...TREE_SPAWNS]) {
+        expect(Math.hypot(s.x - p.x, s.z - p.z)).toBeGreaterThanOrEqual(9);
+      }
+    }
   });
 });

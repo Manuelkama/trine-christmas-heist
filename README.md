@@ -2,9 +2,111 @@
 
 A browser-based 3D stealth and objective game set in a stylized interpretation of Trine University's Angola campus.
 
-**Current build:** `0.30.0` — real-campus verification upgrade (six-area
-audit against official map data, prior Street View reference notes and
-web-verified facts; no map imagery copied into the game).
+**Current build:** `0.34.0` — placement-sense audit, sealed Depot
+Grill Party with a full NPC crowd, proper speakers, public party
+(no code, max 12), chat feed, right-side emotes, Blondie removed
+(back to 8 characters), and adaptive performance for smooth play.
+
+## v0.34.0 — Placement, public party, NPC crowd, performance
+- Party placement audit is numeric: 164 items checked, 0 floating,
+  0 intersections, 0 dance-floor obstructions, 0 blocked paths;
+  behind-bar/DJ/wall cavities unreachable, perimeter 328/328 blocked.
+- Campus placement audit in `sim:headless`: all 1,348 cars inside
+  parking polygons, trees/lamps/signs clear of buildings and roads,
+  0 car overlaps.
+- Speakers are proper cabinets on stands (woofer, tweeter, grille),
+  angled at the dance floor; the huge black panels are gone.
+- Interior is sealed below the rotated exterior shell (same x/z):
+  wood floor, closed ceiling, night windows, no grass/outside leak,
+  no squeezing behind walls/stage/bar. Soles ground on floor/tiles.
+- Party feels full: 17 NPCs including DJ GLENN — 4 at the bar with
+  drinks, a tasteful kissing couple with hearts, a pole dancer,
+  5 dancers, table and standing groups; animated, colliders, paths clear.
+- Blondie removed completely; roster is 8 again and a stale Blondie
+  selection falls back to Heister.
+- HUD: nothing covers anything; radio/stamina have a clear gap,
+  emote bar is aligned on the right, chat feed shows recent messages
+  and your own bubble is depth-test-free so it always appears.
+- **Join Public Party** button: no code, first player hosts, max 12
+  players; private 5-letter rooms unchanged. Peer-to-peer: the
+  public party lives while its host is online.
+- Smooth: adaptive pixel ratio from frame-time EMA, campus hidden
+  while in the sealed party, no sun shadow pass indoors, party NPC
+  animation at 30 Hz, labels/minimap throttled/skipped in party,
+  and 729 static party meshes merged into 18 draw calls.
+
+## v0.33.1 — Party floor, screen, skin, walls, HUD
+- Floor slab top is exactly floorY and dance tiles sit 1 cm proud;
+  player/remote/DJ soles ground on those surfaces (was sinking 8-18 cm).
+- Big east-wall screen flashes TIP THE DJ / DEPOT PARTY (capped
+  brightness, no blinding flash).
+- Blondie and Demon Girl: fair/white skin via skin-pixel detection in
+  the character shader (outfit colours untouched) + fair pack skin.
+- Walls: full-perimeter collision audit (328/328 outside points
+  blocked), movement substeps + hard room clamp, booth/stage/bar-end
+  colliders so nobody slips behind the booth or onto the stage.
+- Party HUD hides minimap, objective, timer, Kisko and detection;
+  chat, emotes, radio, stamina and EXIT stay. Centred bars reserve
+  space so nothing ever covers the music pill or stamina bar
+  (desktop + mobile; stamina visible on phones again).
+
+## v0.33.0 — Depot Grill Party verification + detail upgrade
+- Walls: procedural brick texture, wood wainscot, chair rail/baseboards/
+  crown trim, 6 framed posters + menu board, window mullions/sills.
+- Bar: varied bottles with necks/caps/labels (48), taps, glasses with
+  coloured drinks/straws/coasters on bar and every table, brass foot
+  rail, front panels, shaker, ice bucket, fruit bowl, tip jar.
+- Furniture: stools with backs/foot rings, chairs with legs/cushions,
+  plates, pendant lights over bar/tables, stage platform + cables,
+  balloon clusters, dance-floor confetti, potted plants, dartboard.
+- DJ GLENN is now a real character (Calm Dude Mixamo model) with
+  clothes recoloured black/gold, cap, gold headphones, sunglasses,
+  gold chain; dance-layered mixing, scratch forearm, hand-up.
+- Numeric audit in code (party.audit): detail counts, colliders,
+  spawn clearance. Interior fitted in footprint, not surveyed.
+
+## v0.32.0 — Emotes + DJ GLENN
+
+- **8 emotes in every mode:** Dance, Jump, Wave, Spin, Dab, Clap,
+  Bow, Heart. Keys **1-8** or tap the glass emote bar (icons only on
+  phones). Each plays ~1-3 s with a label bubble over your head,
+  then returns to auto-dance/idle; moving cancels. Mixamo humans get
+  bone-layered poses, pack characters (Storm/Skeleton) whole-body
+  bounce/spin/tilt/bow.
+- **Multiplayer:** emote id + sequence sync in the state stream, so
+  room friends see your emote and bubble; ids are sanitised.
+- **Blondie (9th character):** blonde party girl — fair skin, long
+  blonde hair, pink top/bow, sunglasses on her head. Built from the
+  existing embedded Elizabeth model retextured (no new Mixamo
+  download); a real blonde Mixamo model needs the user's Adobe
+  sign-in and can replace her later. Menu card/preview, all modes,
+  dance and emotes work.
+- **DJ GLENN:** animated DJ behind the upgraded booth — headphones,
+  sunglasses, cap, gold chain, scratching arm, head bob, periodic
+  hand-up — with a neon **DJ GLENN** sign, mixer/laptop, neon booth
+  strips and three capped-opacity light beams over the dance floor.
+
+## v0.31.0 — Depot Grill Party
+
+- 8th mode card: **Depot Grill Party**. Spawns inside an interior bar
+  built inside the real Depot Grill footprint (269.7, -295.6): bar
+  counter with bottle shelves and stools, tables/chairs, checkered
+  dance floor, DJ booth with spinning decks, speakers, disco ball,
+  coloured party lights (capped, no blinding bloom), string lights,
+  neon DEPOT GRILL sign, windows to campus, EXIT door back to menu.
+  Furniture/wall collision; camera clamped inside the room.
+- **Auto-dance:** stand still in the party and your character dances
+  (bounce, arm waves, sway — Mixamo humans and pack characters);
+  moving stops it, stopping resumes. Remote friends dance too.
+- **Chat:** type in the chat bar (Enter/Send, phone-friendly), text
+  appears in a speech bubble over your head for ~4.5 s. In a room,
+  chat relays through the host so friends see each other's bubbles.
+  80-char cap, HTML stripped, canvas-rendered (no injection).
+- **Party playlist:** special party set from the embedded 30s preview
+  tracks (Sexyy Red, Cotton Eye Joe, Dua Lipa, Rihanna, Bossman Dlow,
+  Rema, Beastie Boys, Future) — previews only, no full songs. Radio
+  pill controls work in the party.
+- No timer/guards in party mode; other modes unchanged.
 
 ## v0.30.0 — real-campus verification
 

@@ -12,6 +12,16 @@ const HEIGHT = 1.95;
 const STATES = new Set(['idle', 'walk', 'run', 'jump', 'crouch']);
 const CHARACTER_IDS = ['heister', 'storm', 'baller', 'frat-guy', 'demon-girl', 'calm-dude', 'the-star', 'skeleton'];
 
+/**
+ * Migration fallback for a stale saved/remote selection of the removed
+ * roster entry: resolve it to the Heister instead of failing to load.
+ * Every other id passes through unchanged (unknown ids still throw in
+ * createCharacter, so typos are not silently masked).
+ */
+export function normalizeCharacterId(id) {
+  return id === 'blondie' ? 'heister' : id;
+}
+
 export const CHARACTER_INFO = [
   { id: 'heister', name: 'The Heister', subtitle: 'Original', tagline: 'Quiet moves. Big plans.', accent: '#8d939b' },
   { id: 'storm', name: 'Storm', subtitle: 'Trine mascot', tagline: 'Roar. Go Thunder!', accent: '#003057' },
@@ -294,7 +304,7 @@ function buildFratGuy() {
 }
 
 function buildDemonGirl() {
-  const mats = makeMaterials({ skin: 0x9d4357, top: 0x271a32, bottom: 0x221d2d, dark: 0x100e19, trim: 0xc64e69, shoe: 0x17131d, sole: 0x0c0a10, eye: 0xd9a3b1, white: 0xf8e9ed, pupil: 0x7a142c, hair: 0x211b2f, horn: 0x3b2732, wing: 0x5a2039 });
+  const mats = makeMaterials({ skin: 0xf0c2ae, top: 0x271a32, bottom: 0x221d2d, dark: 0x100e19, trim: 0xc64e69, shoe: 0x17131d, sole: 0x0c0a10, eye: 0xd9a3b1, white: 0xf8e9ed, pupil: 0x7a142c, hair: 0x211b2f, horn: 0x3b2732, wing: 0x5a2039 });
   const b = createBaseRig('demon-girl', mats, { torsoScale: [1.02, 1.08, 0.82], headScale: [0.9, 1.08, 0.92], shoes: 'boot' });
   // Feminine silhouette via tailored waist/hip pieces, still fully covered.
   sphere(b.torso, 0.22, mats.top, 'TailoredJacketWaist', [0, -0.12, 0], [1.07, 0.58, 0.8]);
@@ -550,6 +560,7 @@ function attachAnimation(character, id) {
 
 /** Create any character by stable id. */
 export function createCharacter(id = 'heister', options = {}) {
+  id = normalizeCharacterId(id);
   const builder = BUILDERS[id];
   if (!builder) throw new Error(`Unknown character "${id}". Choose one of: ${CHARACTER_IDS.join(', ')}`);
   const built = builder();
@@ -603,7 +614,7 @@ export const createStarCharacter = (options = {}) => createCharacter('the-star',
 export const createSkeletonCharacter = (options = {}) => createCharacter('skeleton', options);
 
 export function getCharacterInfo(id) {
-  return CHARACTER_INFO.find((item) => item.id === id) ?? null;
+  return CHARACTER_INFO.find((item) => item.id === normalizeCharacterId(id)) ?? null;
 }
 
 export function getCharacterIds() {

@@ -4,7 +4,12 @@ import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { MIXAMO_MODELS, XBOT_MODEL } from './mixamo-models.js';
 import { PLAYER_START } from './config.js';
-import { createCharacter, CHARACTER_INFO } from './characters/index.js';
+import { createCharacter, CHARACTER_INFO, normalizeCharacterId } from './characters/index.js';
+
+// Re-exported so menu/main selection code can normalize a stale saved
+// selection the same way createPlayer does, if it ever persists one.
+export { normalizeCharacterId };
+import { emoteEnvelope } from './emotes.js';
 
 // Playable roster: pack characters show instantly (and stay for Storm and
 // Skeleton); the six human characters then swap to real rigged human GLB
@@ -25,7 +30,7 @@ const HUMAN_MODELS = {
   baller: { accessory: 'headband' },
   'frat-guy': { accessory: 'cap' },
   'calm-dude': { accessory: 'headphones' },
-  'demon-girl': { accessory: 'horns' },
+  'demon-girl': { accessory: 'horns', skinLighten: 0.82 }, // fair skin (user request v0.33.1)
   'the-star': { accessory: 'hoops' },
 };
 // Saturated per-character colour used only if a diffuse map cannot be
@@ -140,18 +145,36 @@ function loadDiffuseTextures(characterId) {
 // boost saturation in the shader to keep skin/clothing colour readable. This
 // only recolours what the map already contains; it cannot invent colour on a
 // missing map, which is what FALLBACK_COLORS covers.
-function saturate(material) {
+function saturate(material, skinLighten = 0) {
   material.onBeforeCompile = (shader) => {
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <map_fragment>',
       `#include <map_fragment>
        {
-         float trineLum = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
-         diffuseColor.rgb = clamp(mix(vec3(trineLum), diffuseColor.rgb, 1.4), 0.0, 1.0);
+         vec3 trineC = diffuseColor.rgb;
+         float trineLum = dot(trineC, vec3(0.2126, 0.7152, 0.0722));
+         diffuseColor.rgb = clamp(mix(vec3(trineLum), trineC, 1.4), 0.0, 1.0);
+         // Fair-skin recolour (Demon Girl, v0.33.1): the body
+         // atlas mixes skin + outfit in one texture, so detect skin-like
+         // pixels by channel ratios (skin: g/r ~0.5, b/r ~0.25 in linear
+         // space; pink/red outfit g/r < 0.2, teal g>r, denim b>r) and
+         // blend only those toward a pale fair tone, preserving the
+         // texture's own shading via luminance scaling.
+         float trineSkin = ${skinLighten.toFixed(2)};
+         if (trineSkin > 0.0) {
+           float gr = trineC.g / max(trineC.r, 0.0001);
+           float br = trineC.b / max(trineC.r, 0.0001);
+           float mask = smoothstep(0.34, 0.48, gr) * (1.0 - smoothstep(0.78, 0.95, gr))
+             * smoothstep(0.12, 0.22, br) * (1.0 - smoothstep(0.55, 0.75, br))
+             * step(trineC.g, trineC.r) * step(trineC.b, trineC.g);
+           float shade = clamp(sqrt(trineLum / 0.42), 0.42, 1.06);
+           vec3 fair = vec3(0.93, 0.73, 0.56) * shade;
+           diffuseColor.rgb = mix(diffuseColor.rgb, fair, mask * trineSkin);
+         }
        }`,
     );
   };
-  material.customProgramCacheKey = () => 'trine-character-saturation';
+  material.customProgramCacheKey = () => `trine-character-saturation-${skinLighten}`;
   return material;
 }
 
@@ -168,6 +191,7 @@ function loadMixamo(characterId) {
   return mixamoCache.get(characterId);
 }
 export function preloadHumanModels(characterId) {
+  characterId = normalizeCharacterId(characterId);
   if (characterId && HUMAN_MODELS[characterId]) {
     loadMixamo(characterId).catch(() => {});
     loadDiffuseTextures(characterId);
@@ -360,7 +384,7 @@ function accessoryMesh(kind) {
       base.position.set(side * 0.082, 0.155, 0);
       group.add(base);
       // Pointed ear poking out sideways through the hair.
-      const ear = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.11, 10), mat('#9d4357'));
+      const ear = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.11, 10), mat('#e8a58f'));
       ear.position.set(side * 0.135, 0.03, 0);
       ear.rotation.z = side * -1.85;
       group.add(ear);
@@ -445,6 +469,28 @@ function accessoryMesh(kind) {
     pendant.scale.set(1, 1, 0.35);
     pendant.position.set(0, -0.225, 0.075);
     group.add(pendant);
+  } else if (kind === 'dj') {
+    // DJ GLENN: black/gold cap, gold headphones, sunglasses, gold chain.
+    const cap = new THREE.Mesh(new THREE.SphereGeometry(0.14, 24, 16), mat('#111118'));
+    cap.scale.set(1, 0.68, 1); cap.position.y = 0.15; group.add(cap);
+    const brim = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.02, 0.16), mat('#e8c766', { metalness: 0.4, roughness: 0.4 }));
+    brim.position.set(0, 0.115, 0.175); brim.rotation.x = 0.08; group.add(brim);
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.152, 0.018, 8, 28, Math.PI), mat('#111118'));
+    band.position.y = 0.05; group.add(band);
+    for (const side of [-1, 1]) {
+      const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 0.055, 18),
+        mat('#e8c766', { metalness: 0.65, roughness: 0.3, emissive: '#7a5c14', emissiveIntensity: 0.35 }));
+      cup.rotation.z = Math.PI / 2; cup.position.set(side * 0.14, 0.045, 0); group.add(cup);
+      const lens = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.045, 0.016), mat('#0a0a12', { roughness: 0.15, metalness: 0.4 }));
+      lens.position.set(side * 0.054, 0.035, 0.12); group.add(lens);
+    }
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.012, 0.016), mat('#e8c766', { metalness: 0.7, roughness: 0.3 }));
+    bridge.position.set(0, 0.048, 0.12); group.add(bridge);
+    const gold = mat('#e8c766', { metalness: 0.85, roughness: 0.25, emissive: '#7a5c14', emissiveIntensity: 0.4 });
+    const chain = new THREE.Mesh(new THREE.TorusGeometry(0.105, 0.011, 8, 28), gold);
+    chain.position.set(0, -0.15, 0.012); chain.rotation.x = Math.PI / 2 - 0.35; group.add(chain);
+    const pendant = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.034, 0.012, 20), gold);
+    pendant.rotation.x = Math.PI / 2 - 0.35; pendant.position.set(0, -0.235, 0.082); group.add(pendant);
   } else if (kind === 'beanie') {
     const beanie = new THREE.Mesh(new THREE.SphereGeometry(0.14, 24, 16), mat('#c1121f'));
     beanie.scale.set(1, 0.68, 1);
@@ -468,7 +514,10 @@ function accessoryMesh(kind) {
   return group;
 }
 
-export function createPlayer(scene, characterId = 'storm') {
+export function createPlayer(scene, characterId = 'storm', opts = {}) {
+  // Stale selection of the removed roster entry falls back to the Heister
+  // for the human-model swap below as well as the pack character.
+  characterId = normalizeCharacterId(characterId);
   const avatar = createCharacter(characterId);
   // Pack characters (Storm, Skeleton, and the stand-in shown while a human
   // model loads) ship envMapIntensity 1; under the room IBL that blows their
@@ -482,7 +531,8 @@ export function createPlayer(scene, characterId = 'storm') {
     }
   });
   const group = new THREE.Group();
-  group.position.set(PLAYER_START.x, 0, PLAYER_START.z);
+  group.position.set(opts.position?.x ?? PLAYER_START.x, opts.position?.y ?? 0, opts.position?.z ?? PLAYER_START.z);
+  if (opts.rotationY) group.rotation.y = opts.rotationY;
   avatar.group.position.y = -0.044; // pack rig feet float 4.4 cm (see below)
   group.add(avatar.group);
   scene.add(group);
@@ -490,9 +540,9 @@ export function createPlayer(scene, characterId = 'storm') {
   const human = {
     mixer: null, actions: {}, current: null, currentName: null,
     loaded: false, idleBlend: 0, spine: null, headBone: null,
-    model: null, baseY: 0, lift: 0, lean: 0, scanBlend: 0,
+    model: null, baseY: 0, lift: 0, lean: 0, scanBlend: 0, bones: {}, danceBlend: 0,
   };
-  const spec = HUMAN_MODELS[characterId];
+  const spec = HUMAN_MODELS[characterId] ? { ...HUMAN_MODELS[characterId], ...opts.spec } : null;
   if (spec) {
     Promise.all([loadMixamo(characterId), loadXbot(), loadDiffuseTextures(characterId)])
       .then(([modelGltf, xbotGltf, diffuseTextures]) => {
@@ -510,6 +560,7 @@ export function createPlayer(scene, characterId = 'storm') {
         model.traverse((object) => {
           if (object.isBone && boneSuffix(object.name) === 'Head') head = object;
           if (object.isBone && boneSuffix(object.name) === 'Spine1') human.spine = object;
+          if (object.isBone) human.bones[boneSuffix(object.name)] = object;
           if (object.isMesh) {
             object.castShadow = true;
             object.frustumCulled = false; // skinned bounds move with the pose
@@ -545,15 +596,15 @@ export function createPlayer(scene, characterId = 'storm') {
               const fallback = partName.includes('hair') ? '#2c2118'
                 : partName.includes('shoe') ? '#23272e'
                 : partName.includes('eye') ? '#3a2a20'
-                : FALLBACK_COLORS[characterId];
+                : (spec.fallbackColor || FALLBACK_COLORS[characterId]);
               return saturate(new THREE.MeshStandardMaterial({
                 map,
-                color: map ? '#ffffff' : fallback,
+                color: map ? (spec.bodyTint || '#ffffff') : fallback,
                 roughness,
                 metalness: 0,
                 envMapIntensity: partName.includes('hair') ? 0.35 : 0.22,
                 side: material.side,
-              }));
+              }), partName.includes('hair') ? 0 : (spec.skinLighten || 0));
             };
             object.material = Array.isArray(object.material)
               ? object.material.map(cloneMaterial)
@@ -598,6 +649,7 @@ export function createPlayer(scene, characterId = 'storm') {
         human.baseY = model.position.y;
         human.loaded = true;
         avatar.group.visible = false;
+        opts.onHumanLoaded?.(human.bones, model);
       })
       .catch((error) => { console.warn('Human model failed to load', characterId, error); });
   }
@@ -616,7 +668,7 @@ export function createPlayer(scene, characterId = 'storm') {
     group,
     legPivots: [],
     armPivots: [],
-    updateAnimation(time, moving, sprinting, crouching) {
+    updateAnimation(time, moving, sprinting, crouching, dancing = false, emote = null) {
       const delta = Math.min(0.05, Math.max(0, time - lastTime));
       lastTime = time;
       // Game.js only reports sprinting && crouching together during the
@@ -676,6 +728,100 @@ export function createPlayer(scene, characterId = 'storm') {
             human.headBone.rotation.x += Math.sin(time * 1.7 + 0.6) * 0.012 * human.idleBlend;
           }
         }
+        // Party dance (v0.31.0): bounce + arm waves + sway layered on
+        // the idle clip, blended so starting/stopping is smooth.
+        human.danceBlend += ((dancing ? 1 : 0) - human.danceBlend) * Math.min(1, delta * 5);
+        if (human.danceBlend > 0.01) {
+          const b = human.danceBlend;
+          const beat = time * Math.PI * 2 * 2; // ~2 Hz party beat
+          if (human.model) human.model.position.y += Math.abs(Math.sin(beat)) * 0.09 * b;
+          const armL = human.bones.LeftArm; const armR = human.bones.RightArm;
+          const foreL = human.bones.LeftForeArm; const foreR = human.bones.RightForeArm;
+          if (armL) armL.rotation.z += (Math.sin(beat) * 0.9 - 0.7) * b;
+          if (armR) armR.rotation.z += (-Math.sin(beat) * 0.9 + 0.7) * b;
+          if (foreL) foreL.rotation.z += Math.cos(beat) * 0.6 * b;
+          if (foreR) foreR.rotation.z += -Math.cos(beat) * 0.6 * b;
+          if (human.spine) {
+            human.spine.rotation.z += Math.sin(beat * 0.5) * 0.16 * b;
+            human.spine.rotation.y += Math.sin(beat * 0.5) * 0.22 * b;
+          }
+          if (human.headBone) human.headBone.rotation.z += Math.sin(beat * 0.5 + 0.4) * 0.14 * b;
+        }
+        // Emotes (v0.32.0): procedural pose layered on the clip, same
+        // bone axes as the party dance. Envelope blends in/out.
+        if (human.model) human.model.rotation.y = Math.PI;
+        if (emote) {
+          const e = emoteEnvelope(emote.progress);
+          const t = emote.elapsed;
+          const p = emote.progress;
+          const armL = human.bones.LeftArm; const armR = human.bones.RightArm;
+          const foreL = human.bones.LeftForeArm; const foreR = human.bones.RightForeArm;
+          const beat = t * Math.PI * 4;
+          const bounce = (amount, rate = 1) => {
+            if (human.model) human.model.position.y += Math.abs(Math.sin(beat * rate)) * amount * e;
+          };
+          switch (emote.id) {
+            case 'dance':
+              bounce(0.16);
+              if (armL) armL.rotation.z += (Math.sin(beat) * 1.3 - 1.0) * e;
+              if (armR) armR.rotation.z += (-Math.sin(beat) * 1.3 + 1.0) * e;
+              if (foreL) foreL.rotation.z += Math.cos(beat) * 0.9 * e;
+              if (foreR) foreR.rotation.z += -Math.cos(beat) * 0.9 * e;
+              if (human.spine) human.spine.rotation.y += Math.sin(beat * 0.5) * 0.35 * e;
+              break;
+            case 'jump':
+              if (human.model) human.model.position.y += Math.abs(Math.sin(p * Math.PI * 3)) * 0.42 * e;
+              if (armL) armL.rotation.z += -2.5 * e;
+              if (armR) armR.rotation.z += 2.5 * e;
+              break;
+            case 'wave':
+              if (armR) armR.rotation.z += 2.7 * e;
+              if (foreR) foreR.rotation.z += (0.5 + Math.sin(t * 11) * 0.65) * e;
+              if (human.headBone) human.headBone.rotation.z += 0.16 * e;
+              bounce(0.04);
+              break;
+            case 'spin':
+              if (human.model) human.model.rotation.y = Math.PI + p * Math.PI * 2;
+              if (armL) armL.rotation.z += -1.5 * e;
+              if (armR) armR.rotation.z += 1.5 * e;
+              bounce(0.09);
+              break;
+            case 'dab':
+              if (armR) armR.rotation.z += 2.5 * e;
+              if (foreR) foreR.rotation.z += 0.4 * e;
+              if (armL) armL.rotation.z += -0.7 * e;
+              if (foreL) foreL.rotation.z += -1.6 * e;
+              if (human.headBone) human.headBone.rotation.x += 0.55 * e;
+              if (human.spine) { human.spine.rotation.z += 0.3 * e; human.spine.rotation.x += 0.25 * e; }
+              break;
+            case 'clap': {
+              const clap = Math.sin(t * 13) * 0.3;
+              if (armL) armL.rotation.z += (1.0 + clap) * e;
+              if (armR) armR.rotation.z += (-1.0 - clap) * e;
+              if (foreL) foreL.rotation.z += (0.7 + clap) * e;
+              if (foreR) foreR.rotation.z += (-0.7 - clap) * e;
+              bounce(0.05);
+              break;
+            }
+            case 'bow': {
+              const dip = Math.sin(p * Math.PI);
+              if (human.spine) human.spine.rotation.x += dip * 0.85;
+              if (human.headBone) human.headBone.rotation.x += dip * 0.35;
+              if (armL) armL.rotation.z += -0.45 * dip;
+              if (armR) armR.rotation.z += 0.45 * dip;
+              break;
+            }
+            case 'heart':
+              if (armL) armL.rotation.z += -2.3 * e;
+              if (armR) armR.rotation.z += 2.3 * e;
+              if (foreL) foreL.rotation.z += 1.25 * e;
+              if (foreR) foreR.rotation.z += -1.25 * e;
+              if (human.headBone) human.headBone.rotation.z += Math.sin(t * 5) * 0.14 * e;
+              bounce(0.1, 0.5);
+              break;
+            default: break;
+          }
+        }
         // Forward lean by state, layered on the clip: sprint drives the
         // chest forward, crouch-walking hunches over the slowed walk
         // cycle (the held sneak pose already crouches, so no lean there).
@@ -708,8 +854,25 @@ export function createPlayer(scene, characterId = 'storm') {
       const blend = 1 - Math.exp(-delta * 12);
       packY += (targetY - packY) * blend;
       packScaleY += (targetScaleY - packScaleY) * blend;
-      avatar.group.position.y = packY;
+      // Pack emotes: whole-body bounce/spin/tilt/bow (no exposed arm rig).
+      let emoteY = 0; let emoteRotY = 0; let emoteRotZ = 0; let emoteRotX = 0;
+      if (emote) {
+        const e = emoteEnvelope(emote.progress);
+        const t = emote.elapsed; const p = emote.progress;
+        if (emote.id === 'dance') { emoteY = Math.abs(Math.sin(t * Math.PI * 4)) * 0.18 * e; emoteRotZ = Math.sin(t * Math.PI * 2) * 0.2 * e; emoteRotY = Math.sin(t * Math.PI) * 0.5 * e; }
+        else if (emote.id === 'jump') emoteY = Math.abs(Math.sin(p * Math.PI * 3)) * 0.45 * e;
+        else if (emote.id === 'wave') { emoteY = Math.abs(Math.sin(t * Math.PI * 3)) * 0.06 * e; emoteRotZ = Math.sin(t * 11) * 0.12 * e; }
+        else if (emote.id === 'spin') { emoteRotY = p * Math.PI * 2; emoteY = Math.abs(Math.sin(t * Math.PI * 4)) * 0.1 * e; }
+        else if (emote.id === 'dab') { emoteRotZ = 0.38 * e; emoteRotX = 0.3 * e; }
+        else if (emote.id === 'clap') emoteY = Math.abs(Math.sin(t * Math.PI * 6)) * 0.08 * e;
+        else if (emote.id === 'bow') emoteRotX = Math.sin(p * Math.PI) * 0.75;
+        else if (emote.id === 'heart') { emoteY = Math.abs(Math.sin(t * Math.PI * 2)) * 0.12 * e; emoteRotZ = Math.sin(t * 5) * 0.14 * e; }
+      }
+      avatar.group.position.y = packY + (dancing ? Math.abs(Math.sin(time * Math.PI * 4)) * 0.12 : 0) + emoteY;
       avatar.group.scale.y = packScaleY;
+      avatar.group.rotation.z = (dancing ? Math.sin(time * Math.PI * 2) * 0.14 : 0) + emoteRotZ;
+      avatar.group.rotation.y = (dancing ? Math.sin(time * Math.PI) * 0.35 : 0) + emoteRotY;
+      avatar.group.rotation.x = emoteRotX;
       // Same cadence correction as the human clips: the pack walk/run
       // phases imply ~1.3 / ~2.9 m/s against 4.6 / 7.0 m/s ground speed.
       const deltaScale = crouchWalking ? 1.4
@@ -722,6 +885,8 @@ export function createPlayer(scene, characterId = 'storm') {
         jumping: false,
       });
     },
+    get humanLoaded() { return human.loaded; },
+    get bones() { return human.bones; },
     setVisible(visible) { group.visible = visible; },
     setGhost(ghost) {
       group.traverse((object) => {

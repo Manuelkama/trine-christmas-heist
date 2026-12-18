@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { CAMPUS_LAND } from './campus-data.js';
 
 // Rideable campus e-scooters (v0.25.0, user request).
 // Spec: scattered randomly around campus, faster than sprinting, and the
@@ -121,12 +122,32 @@ export function roadEdgeDistance(roads, x, z) {
   return best;
 }
 
+const pointInPoly = (x, z, poly) => {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i, i += 1) {
+    const [xi, zi] = poly[i]; const [xj, zj] = poly[j];
+    if ((zi > z) !== (zj > z) && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+};
+// Ground a parked scooter does not belong on: parking asphalt (stalls/
+// aisles), pitches, golf playing surfaces, water, forest floor.
+const NO_PARK_LAND = new Set(['parking', 'pitch', 'stadium', 'fairway', 'green', 'tee', 'bunker', 'water', 'forest']);
+const onNoParkLand = (x, z) => CAMPUS_LAND.some(
+  (land) => NO_PARK_LAND.has(land.kind) && pointInPoly(x, z, land.poly),
+);
+
 // Scatter SCOOTER_COUNT scooters at deterministic-random clear spots just
-// off paths/roads (never on a pavement, in a building, inside a prop, or
-// on top of a gameplay point). isBlocked(x, z, radius) is Game.pointBlocked.
+// off campus paths/streets (never on a pavement, in a building, inside a
+// prop, on parking/sport/golf/forest ground, or on top of a gameplay
+// point). isBlocked(x, z, radius) is Game.pointBlocked.
 export function placeScooters({ roads, isBlocked, heightAt, avoidPoints = [], count = SCOOTER_COUNT, seed = 20261217 }) {
   const rand = mulberry32(seed);
-  const usable = roads.filter((r) => r.cls !== 'standard_gauge' && r.points.length > 1);
+  // Campus paths and streets only: not the Maumee highway verge, not
+  // rail, and not the far residential streets east/south of campus
+  // where scooters used to spawn in the neighbourhood and forest.
+  const usable = roads.filter((r) => r.points.length > 1
+    && ['footway', 'residential', 'tertiary', 'unclassified', 'service'].includes(r.cls));
   const placed = [];
   let spread = 55;
   for (let attempt = 0; attempt < 20000 && placed.length < count; attempt += 1) {
@@ -147,8 +168,15 @@ export function placeScooters({ roads, isBlocked, heightAt, avoidPoints = [], co
     const offset = (road.width || 4) / 2 + 1.1 + rand() * 1.6;
     const x = cx + (-uz) * side * offset;
     const z = cz + ux * side * offset;
-    if (Math.abs(x) > 600 || Math.abs(z) > 500) continue;
+    if (x < -500 || x > 520 || z < -475 || z > 465) continue; // on campus
     if (roadEdgeDistance(roads, x, z) < 0.85) continue; // off every pavement/road
+    if (onNoParkLand(x, z)) continue;
+    // Parked on a kickstand: gentle ground only, both wheels down.
+    const slope = Math.max(
+      Math.abs(heightAt(x + 0.6, z) - heightAt(x - 0.6, z)),
+      Math.abs(heightAt(x, z + 0.6) - heightAt(x, z - 0.6)),
+    ) / 1.2;
+    if (slope > 0.16) continue;
     if (isBlocked(x, z, 0.65)) continue; // buildings + props (cars, trees, hedges)
     if (avoidPoints.some((p) => Math.hypot(x - p.x, z - p.z) < 9)) continue;
     if (placed.some((s) => Math.hypot(x - s.x, z - s.z) < spread)) continue;

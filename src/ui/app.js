@@ -1,8 +1,9 @@
 import { GAME_MODES } from '../game/config.js';
 import { CHARACTERS, preloadHumanModels } from '../game/player.js';
-import { getRadio } from '../game/radio.js';
+import { getRadio, RADIO_TRACKS, PARTY_RADIO_TRACKS } from '../game/radio.js';
 import { createMenuSnowfall } from '../game/effects.js';
 import { createMenuPreview } from './menu-preview.js';
+import { EMOTES } from '../game/emotes.js';
 
 // SF-Symbols-style line icons per mode (inline SVG, currentColor).
 const MODE_ICONS = {
@@ -13,6 +14,7 @@ const MODE_ICONS = {
   traitor: '<path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>',
   'team-tag': '<path d="M5 21V4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M5 4h12l-2.5 4L17 12H5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>',
   'window-panic': '<rect x="4" y="4" width="16" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 4v16M4 12h16M8 8l2 2M16 8l-2 2" stroke="currentColor" stroke-width="1.4"/>',
+  'depot-party': '<circle cx="12" cy="8" r="4.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 3.5v9M7.5 8h9M12 12.5V16M8 21l4-5 4 5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
 };
 
 function formatTime(seconds) {
@@ -59,7 +61,7 @@ export function mountApp(root) {
             <section class="menu-panel menu-modes" aria-label="Choose a mode">
               <div class="menu-panel-head">
                 <h2>Mode</h2>
-                <span class="menu-panel-count">7 ways to play</span>
+                <span class="menu-panel-count" id="mode-count">8 ways to play</span>
               </div>
               <div class="mode-list" id="mode-grid"></div>
               <div class="room-card">
@@ -72,9 +74,11 @@ export function mountApp(root) {
                   <input id="room-code" class="room-input" maxlength="5" placeholder="CODE" aria-label="Room code" />
                   <button type="button" class="room-button" id="room-join">Join</button>
                 </div>
+                <button type="button" class="room-button room-public" id="room-public">Join Public Party</button>
+                <p class="room-public-note">Public party &middot; up to 12 players &middot; no code needed</p>
                 <p class="room-status" id="room-status">Solo vs AI by default. Host or join a room to see friends on campus (needs internet).</p>
               </div>
-              <p class="simple-menu-foot">WASD to move · Shift to sprint · Space to jump · E off a scooter</p>
+              <p class="simple-menu-foot">WASD to move · Shift to sprint · Space to jump · E off a scooter · v0.34.0</p>
             </section>
           </div>
         </div>
@@ -101,6 +105,14 @@ export function mountApp(root) {
           <div class="touch-main-actions"><button type="button" id="touch-jump" class="touch-button">JUMP</button><button type="button" id="touch-interact" class="touch-button touch-interact">INTERACT</button><button type="button" id="touch-ability" class="touch-button touch-power">KISKO</button><button type="button" id="touch-cycle" class="touch-button">SWITCH</button></div>
         </div>
 
+        <div class="emote-bar" id="emote-bar" role="toolbar" aria-label="Emotes (keys 1 to 8)"></div>
+        <div class="chat-dock hidden" id="chat-dock">
+          <div class="chat-feed" id="chat-feed" role="log" aria-live="polite" aria-label="Recent chat messages"></div>
+          <form class="chat-bar" id="chat-bar" autocomplete="off">
+            <input id="chat-input" class="chat-input" maxlength="80" placeholder="Type a message… Enter to send" aria-label="Chat message" enterkeyhint="send" />
+            <button type="submit" class="chat-send" id="chat-send">Send</button>
+          </form>
+        </div>
         <div class="crosshair hidden" id="crosshair" aria-hidden="true">+</div>
         <div class="scooter-pill hidden" id="scooter-pill"><span>SCOOTER</span><div class="scooter-track"><i id="scooter-fill"></i></div><b id="scooter-battery">60s</b></div>
         <div class="detection-pill" id="detection-pill"><span id="detection-eye">◉</span><div class="detection-track"><i id="detection-fill"></i></div><b id="detection-label">Hidden</b></div>
@@ -189,7 +201,13 @@ export function mountApp(root) {
     card.type = 'button';
     card.setAttribute('aria-label', `Play ${mode.name}: ${mode.summary}`);
     card.innerHTML = `<span class="mode-icon" aria-hidden="true"><svg viewBox="0 0 24 24">${MODE_ICONS[mode.id] || ''}</svg></span><span class="mode-text"><strong>${mode.name}</strong><span class="mode-summary">${mode.summary}</span></span><span class="mode-play">Play</span>`;
-    card.addEventListener('click', () => handlers.start?.(mode.id, selectedCharacter));
+    card.addEventListener('click', () => {
+      // Depot Grill Party gets its special party playlist (embedded
+      // previews); other modes keep the campus radio set.
+      radio.setTracks(mode.id === 'depot-party' ? PARTY_RADIO_TRACKS : RADIO_TRACKS);
+      if (mode.id === 'depot-party') radio.play();
+      handlers.start?.(mode.id, selectedCharacter);
+    });
     modeGrid.append(card);
   }
 
@@ -240,10 +258,75 @@ export function mountApp(root) {
   document.addEventListener('pointerdown', unlockRadio);
   document.addEventListener('keydown', unlockRadio);
 
+  const chatDock = root.querySelector('#chat-dock');
+  const chatFeed = root.querySelector('#chat-feed');
+  const chatBar = root.querySelector('#chat-bar');
+  const chatInput = root.querySelector('#chat-input');
+  // Chat feed: main.js calls addChatMessage({type,id,name,text,own}) for
+  // BOTH own and remote messages, so submit must not render locally
+  // (that would duplicate the own message). This only renders the feed;
+  // the speech bubble over the player is handled elsewhere.
+  const seenChatIds = new Set();
+  function addChatMessage(message, maybeText) {
+    const data = (message && typeof message === 'object')
+      ? message
+      : { name: message, text: maybeText };
+    const text = String(data.text ?? '').trim().slice(0, 160);
+    if (!text) return;
+    if (data.id !== undefined && data.id !== null) {
+      const key = String(data.id);
+      if (seenChatIds.has(key)) return; // same message delivered twice
+      seenChatIds.add(key);
+    }
+    const own = Boolean(data.own);
+    const name = String(data.name ?? '').trim().slice(0, 24) || (own ? 'You' : 'Player');
+    const row = document.createElement('div');
+    row.className = own ? 'chat-message chat-message-own' : 'chat-message';
+    const nameEl = document.createElement('strong');
+    nameEl.className = 'chat-name';
+    nameEl.textContent = name;
+    const textEl = document.createElement('span');
+    textEl.className = 'chat-text';
+    textEl.textContent = text;
+    row.append(nameEl, textEl);
+    chatFeed.append(row);
+    while (chatFeed.children.length > 6) chatFeed.firstElementChild.remove();
+  }
+  chatBar.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const text = chatInput.value.trim();
+    if (text) handlers.chat?.(text); // main.js echoes it back via addChatMessage
+    chatInput.value = '';
+    chatInput.blur();
+  });
+  // Keep game keys from firing while typing (input.js also guards).
+  chatInput.addEventListener('keydown', (event) => event.stopPropagation());
+
+  // Emote bar (v0.32.0): glass pills, tap or keys 1-8, all modes.
+  const emoteBar = root.querySelector('#emote-bar');
+  const emoteButtons = new Map();
+  for (const emote of EMOTES) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'emote-btn';
+    button.dataset.emote = emote.id;
+    button.setAttribute('aria-label', `${emote.label} emote (key ${emote.key})`);
+    button.innerHTML = `<span class="emote-icon" aria-hidden="true">${emote.icon}</span><span class="emote-label">${emote.label}</span><kbd>${emote.key}</kbd>`;
+    button.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      handlers.emote?.(emote.id);
+    });
+    emoteButtons.set(emote.id, button);
+    emoteBar.append(button);
+  }
+
   const handlers = {
+    chat: null,
+    emote: null,
     start: null,
     hostRoom: null,
     joinRoom: null,
+    publicParty: null,
     restart: null,
     quit: null,
     modeInfo: null,
@@ -258,6 +341,12 @@ export function mountApp(root) {
     infoModal.classList.remove('hidden');
   };
 
+  root.querySelector('#room-public').addEventListener('click', () => {
+    root.querySelector('#room-status').textContent = handlers.publicParty
+      ? 'Joining public party… up to 12 players, no code needed.'
+      : 'Public party · up to 12 players · no code needed.';
+    handlers.publicParty?.();
+  });
   root.querySelector('#room-host').addEventListener('click', () => handlers.hostRoom?.());
   root.querySelector('#room-join').addEventListener('click', () => {
     const code = root.querySelector('#room-code').value.trim().toUpperCase();
@@ -283,8 +372,12 @@ export function mountApp(root) {
 
   return {
     onStart(callback) { handlers.start = callback; },
+    onChat(callback) { handlers.chat = callback; },
+    onEmote(callback) { handlers.emote = callback; },
     onHostRoom(callback) { handlers.hostRoom = callback; },
     onJoinRoom(callback) { handlers.joinRoom = callback; },
+    onPublicParty(callback) { handlers.publicParty = callback; },
+    addChatMessage,
     setRoomStatus(text) { root.querySelector('#room-status').textContent = text; },
     setRoomCode(code) { root.querySelector('#room-code').value = code; },
     onRestart(callback) { handlers.restart = callback; },
@@ -294,16 +387,32 @@ export function mountApp(root) {
     showInfo,
     radio,
     getGameMount() { return gameMount; },
-    showGame() { menu.classList.add('hidden'); gameScreen.classList.remove('hidden'); root.querySelector('#result-overlay').classList.add('hidden'); },
-    showMenu() { gameScreen.classList.add('hidden'); menu.classList.remove('hidden'); root.querySelector('#result-overlay').classList.add('hidden'); },
+    showGame() { menu.classList.add('hidden'); gameScreen.classList.remove('hidden', 'result-open'); root.querySelector('#result-overlay').classList.add('hidden'); },
+    showMenu() {
+      chatDock.classList.add('hidden');
+      chatFeed.replaceChildren();
+      seenChatIds.clear();
+      gameScreen.classList.add('hidden');
+      gameScreen.classList.remove('result-open');
+      menu.classList.remove('hidden');
+      root.querySelector('#result-overlay').classList.add('hidden');
+    },
     showResult(result = { success: true }) {
+      gameScreen.classList.add('result-open');
       root.querySelector('#result-eyebrow').textContent = result.success ? 'YOU WIN' : 'TIME UP';
       root.querySelector('#result-title').innerHTML = result.title || (result.success ? 'THE TREE<br><em>IS HOME.</em>' : 'THE TREE<br><em>STAYS LOST.</em>');
       root.querySelector('#result-copy').textContent = result.copy || (result.success ? 'You delivered the Christmas tree to the James University Center.' : 'Time expired. Give it another run.');
       root.querySelector('#result-overlay').classList.remove('hidden');
     },
     updateHud(state) {
-      hud.timer.textContent = formatTime(state.time);
+      chatDock.classList.toggle('hidden', !state.party);
+      // Party HUD: no minimap/objective/timer/Kisko/detection clutter;
+      // chat, emotes, radio, stamina and EXIT stay (CSS .party-mode).
+      gameScreen.classList.toggle('party-mode', Boolean(state.party));
+      for (const [id, button] of emoteButtons) {
+        button.classList.toggle('emote-active', state.emote === id);
+      }
+      hud.timer.textContent = state.party ? 'PARTY' : formatTime(state.time);
       hud['objective-title'].textContent = state.objective;
       hud['objective-detail'].textContent = state.objectiveDetail;
       // Arrow points toward the objective relative to where the camera faces.

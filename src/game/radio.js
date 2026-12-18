@@ -91,6 +91,11 @@ export const RADIO_TRACKS = [
   }
 ];
 
+// Depot Grill Party playlist: the party tracks from the embedded preview
+// set (no full songs; 30s previews only, same licensing as the radio).
+export const PARTY_RADIO_TRACKS = [0, 1, 5, 6, 7, 8, 9, 10, 11]
+  .map((i) => RADIO_TRACKS[i]);
+
 /**
  * Create a radio controller.
  * @param {object} [options]
@@ -102,7 +107,7 @@ export const RADIO_TRACKS = [
  * @param {Function} [options.onChange]   Called with getState() on every change.
  */
 export function createRadio(options = {}) {
-  const tracks = options.tracks?.length ? options.tracks : RADIO_TRACKS;
+  let tracks = options.tracks?.length ? options.tracks : RADIO_TRACKS;
   const audio = options.audioFactory ? options.audioFactory() : new Audio();
   const listeners = new Set();
   if (options.onChange) listeners.add(options.onChange);
@@ -249,8 +254,15 @@ export function createRadio(options = {}) {
 
   load(index); // cue the first track so the pill can show it before any gesture
 
+  function setTracks(nextTracks) {
+    if (!nextTracks?.length || nextTracks === tracks) return;
+    tracks = nextTracks;
+    load(0);
+    if (started && !userPaused && enabled) play(); else emit();
+  }
+
   return {
-    play, pause, toggle, next, prev,
+    play, pause, toggle, next, prev, setTracks,
     setMuted, toggleMute, setEnabled, unlock,
     getState,
     subscribe(fn) { listeners.add(fn); fn(getState()); return () => listeners.delete(fn); },
