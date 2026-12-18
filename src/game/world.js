@@ -256,7 +256,7 @@ export const HEIGHT_OVERRIDES = [
   ['James University Center', 11], ['Forman Hall', 10], ['Best Hall', 12],
   ['T. Furth Center', 12], ['Thunder Ice Arena', 15], ['MTI Center', 14],
   ['Athletic and Recreation Center', 16], ['Hershey Hall', 10], ['Fabiani Hall', 12],
-  ['Reiners Hall', 11], // was 14 m purely from the footprint-area tier
+  ['Reiners Hall', 8.5], ['Taylor Hall', 9.5], ['Ford Hall', 11],
 ];
 const PITCHED = new Set(['Academic', 'Administrative', 'Student Residences', 'Guest Housing', 'Student Life and Dining']);
 
@@ -505,7 +505,7 @@ const getAsphalt = (base = '#8b949a') => {
   return asphaltSurfaces.get(base);
 };
 const asphaltMat = () => new THREE.MeshStandardMaterial({
-  ...getAsphalt('#8b949a'), roughness: 1, bumpScale: 0.14, side: THREE.DoubleSide,
+  ...getAsphalt('#5d666d'), roughness: 0.82, bumpScale: 0.14, side: THREE.DoubleSide,
 });
 const parkingMat = () => new THREE.MeshStandardMaterial({
   ...cloneMaps(getAsphalt('#7e868c'), 1 / 9, 1 / 9), roughness: 1, bumpScale: 0.14, side: THREE.DoubleSide,
@@ -627,11 +627,35 @@ function drawFacade(g, s, base, style, mode) {
     for (let i = 0; i <= 6; i += 1) g.fillRect(i * s / 6 - 1.5, 0, 3, s);
     g.fillRect(0, s / 2 - 1.5, s, 3);
   } else if (style === 'glass') {
-    g.fillStyle = F(shade(base, 0.78), '#787878', '#969696');
-    g.fillRect(0, 0, s, s); // spandrel / mullion field behind the glazing
-    g.fillStyle = F('rgba(40,52,58,0.5)', '#565656', '#8c8c8c');
-    for (let i = 0; i <= 12; i += 1) g.fillRect(i * s / 12 - 1, 0, 2, s);
-    for (let j = 0; j <= 8; j += 1) g.fillRect(0, j * s / 8 - 1, s, 2);
+    // Real curtain-wall glazing: blue-grey panes, white mullions, brick
+    // piers every third bay (Best Hall / James UC / Bock / SDI). The detail
+    // pass skips punched windows on glassy buildings, so the texture must
+    // carry the glass itself (v0.30 audit: glass facades had no glass).
+    g.fillStyle = F('#e8e6e0', '#a8a8a8', '#c8c8c8');
+    g.fillRect(0, 0, s, s); // white mullion field
+    for (let i = 0; i < 12; i += 1) {
+      for (let j = 0; j < 8; j += 1) {
+        const tone = rand();
+        const lit = tone > 0.78;
+        g.fillStyle = F(lit ? '#c9a86a' : ['#3d5a6b', '#46687c', '#35505f', '#52788c'][Math.floor(tone * 4) % 4],
+          '#464646', '#3c3c3c', lit ? '#8a6a34' : '#0e161c');
+        g.fillRect(i * s / 12 + 3, j * s / 8 + 3, s / 12 - 6, s / 8 - 6);
+        if (mode === 'color' && !lit) {
+          g.fillStyle = 'rgba(215,232,240,0.22)';
+          g.beginPath();
+          g.moveTo(i * s / 12 + 6, (j + 1) * s / 8 - 6);
+          g.lineTo(i * s / 12 + s / 24, j * s / 8 + 6);
+          g.lineTo(i * s / 12 + s / 24 + 14, j * s / 8 + 6);
+          g.lineTo(i * s / 12 + 20, (j + 1) * s / 8 - 6);
+          g.closePath(); g.fill();
+        }
+      }
+    }
+    // Red-brick piers every third bay + grey metal band at the top.
+    g.fillStyle = F('#a34d3d', '#7a7a7a', '#e8e8e8');
+    for (let i = 0; i <= 12; i += 3) g.fillRect(i * s / 12 - s / 48, 0, s / 24, s);
+    g.fillStyle = F('#8b949a', '#8a8a8a', '#b8b8b8');
+    g.fillRect(0, 0, s, s / 16);
   }
   // Windows + trim in the established 256-unit design space.
   g.save(); g.scale(s / 256, s / 256);
@@ -754,7 +778,7 @@ function facadeMaps(base, style) {
 const wallMats = new Map();
 function buildingMats(building) {
   const { cat, name } = building;
-  const glass = name.includes('Best Hall') || name.includes('Bock Center') || name.includes('Steel Dynamics Inc. Center');
+  const glass = name.includes('Best Hall') || name.includes('Bock Center') || name.includes('Steel Dynamics Inc. Center') || name.includes('James University Center');
   const roofOverride = roofOverrideFor(building);
   const key = `${cat}|${glass ? 'glass' : ''}|${roofOverride ? roofOverride[1] : ''}`;
   if (!wallMats.has(key)) {
@@ -799,26 +823,48 @@ function shapeFromPoly(poly, holes = []) {
 // Hip-style pitched roof following the footprint: triangulated cap whose
 // vertices rise with distance from the eaves.
 function pitchedRoof(building, height, color, baseY = 0, mode = 'hip') {
+  // Subdivide the triangulated cap so interior vertices exist: ShapeGeometry
+  // alone has only perimeter vertices, which made every hip roof flat and
+  // gable roofs warped slabs floating off the walls (v0.30 audit W1).
   const shape = shapeFromPoly(building.poly, building.holes);
-  const geo = new THREE.ShapeGeometry(shape, 2);
+  let geo = new THREE.ShapeGeometry(shape, 2);
   geo.rotateX(-Math.PI / 2);
+  for (let level = 0; level < 3; level += 1) {
+    const pos = geo.attributes.position;
+    const idx = geo.index ? geo.index.array : [...Array(pos.count).keys()];
+    const verts = [];
+    for (let i = 0; i < pos.count; i += 1) verts.push([pos.getX(i), pos.getZ(i)]);
+    const midCache = new Map();
+    const mid = (a, b) => {
+      const key = a < b ? `${a}_${b}` : `${b}_${a}`;
+      if (!midCache.has(key)) {
+        midCache.set(key, verts.length);
+        verts.push([(verts[a][0] + verts[b][0]) / 2, (verts[a][1] + verts[b][1]) / 2]);
+      }
+      return midCache.get(key);
+    };
+    const tris = [];
+    for (let t = 0; t < idx.length; t += 3) {
+      const [a, b, c] = [idx[t], idx[t + 1], idx[t + 2]];
+      const ab = mid(a, b); const bc = mid(b, c); const ca = mid(c, a);
+      tris.push(a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca);
+    }
+    const ng = new THREE.BufferGeometry();
+    ng.setAttribute('position', new THREE.Float32BufferAttribute(verts.flatMap(([x, z]) => [x, 0, z]), 3));
+    ng.setIndex(tris);
+    geo = ng;
+  }
   const pos = geo.attributes.position;
   const edges = [];
   for (let i = 0, j = building.poly.length - 1; i < building.poly.length; j = i, i += 1) {
     edges.push([building.poly[j], building.poly[i]]);
   }
-  const [gMinX, gMaxX, gMinZ, gMaxZ] = polyBBox(building.poly);
-  const gableAlongX = (gMaxX - gMinX) >= (gMaxZ - gMinZ);
-  const gableHalf = (gableAlongX ? gMaxZ - gMinZ : gMaxX - gMinX) / 2;
-  const gableCentre = gableAlongX ? (gMinZ + gMaxZ) / 2 : (gMinX + gMaxX) / 2;
+  const pitch = mode === 'gable' ? 0.62 : 0.52;
+  const cap = mode === 'gable' ? 6.2 : 4.6;
+  // Forman Hall: verified low-pitch hipped roof.
+  const lowPitch = /Forman/.test(building.name || '');
   for (let v = 0; v < pos.count; v += 1) {
     const x = pos.getX(v); const z = pos.getZ(v);
-    if (mode === 'gable') {
-      // Rise by distance to the long axis only: a true gable ridge.
-      const dAxis = Math.abs((gableAlongX ? z : x) - gableCentre);
-      pos.setY(v, baseY + height + Math.min(Math.max(0, gableHalf - dAxis) * 0.52, 4.6));
-      continue;
-    }
     let dMin = Infinity;
     for (const [[ax, az], [bx, bz]] of edges) {
       const dx = bx - ax; const dz = bz - az;
@@ -827,7 +873,8 @@ function pitchedRoof(building, height, color, baseY = 0, mode = 'hip') {
       t = Math.max(0, Math.min(1, t));
       dMin = Math.min(dMin, Math.hypot(x - (ax + t * dx), z - (az + t * dz)));
     }
-    pos.setY(v, baseY + height + Math.min(dMin * 0.52, 4.6));
+    const rise = lowPitch ? Math.min(dMin * 0.3, 2.6) : Math.min(dMin * pitch, cap);
+    pos.setY(v, baseY + height + rise);
   }
   geo.computeVertexNormals();
   const roof = new THREE.Mesh(geo, roofMat(color, THREE.DoubleSide));
@@ -1008,6 +1055,22 @@ function ribbonGeometry(rawPoints, width, offset = 0) {
 function addRoads(scene) {
   const asphalt = asphaltMat();
   const concrete = concreteMat();
+  // Sidewalks both sides of major streets (OSM footways alone left Maumee,
+  // College, Oakwood and Park Ave with none).
+  const SIDEWALK_STREETS = new Set(['West Maumee Street', 'College Street', 'Oakwood Street',
+    'Park Avenue', 'University Avenue', 'Thunder Drive', 'McKinley Street']);
+  for (const road of CAMPUS_ROADS) {
+    if (!SIDEWALK_STREETS.has(road.name) || road.subtype === 'rail') continue;
+    for (const side of [-1, 1]) {
+      const walk = new THREE.Mesh(
+        ribbonGeometry(road.points, 2.0, side * (road.width / 2 + 1.15)), concrete);
+      walk.position.y = 0.05;
+      walk.userData.noDrape = true;
+      tag(walk, 'sidewalk');
+      walk.receiveShadow = true;
+      scene.add(walk);
+    }
+  }
   const edgeMat = mat('#e8e6da', { side: THREE.DoubleSide });
   const dashTransforms = [];
   for (const road of CAMPUS_ROADS) {
@@ -1020,6 +1083,7 @@ function addRoads(scene) {
     mesh.receiveShadow = true;
     scene.add(mesh);
     if (!isPath && road.width >= 8) {
+      const divided = road.name === 'University Avenue';
       for (const side of [-1, 1]) {
         const edge = new THREE.Mesh(
           ribbonGeometry(road.points, 0.28, side * (road.width / 2 - 0.55)), edgeMat,
@@ -1029,8 +1093,9 @@ function addRoads(scene) {
         tag(edge, 'roadEdgeLine');
         scene.add(edge);
       }
-      // Centre dashes every 12 m.
+      // Centre dashes every 12 m (not on one-way divided carriageways).
       let carry = 0;
+      if (!divided) {
       for (let i = 1; i < road.points.length; i += 1) {
         const [ax, az] = road.points[i - 1]; const [bx, bz] = road.points[i];
         const segLen = Math.hypot(bx - ax, bz - az);
@@ -1039,6 +1104,7 @@ function addRoads(scene) {
           dashTransforms.push([ax + (bx - ax) * t, az + (bz - az) * t, Math.atan2(bx - ax, bz - az)]);
         }
         carry = (carry + segLen) % 12;
+      }
       }
     }
   }
@@ -1364,7 +1430,7 @@ function addLotSigns(scene) {
 export const LAND_STYLE = {
   golf: ['#71966d', 0.012], forest: ['#618761', 0.014], fairway: ['#81a47a', 0.02],
   green: ['#8db587', 0.026], tee: ['#86ac81', 0.024], pitch: ['#62a474', 0.022],
-  stadium: ['#4e9672', 0.024], parking: [null, 0.03], water: ['#b7d2e6', 0.018], bunker: ['#e2d0a4', 0.028],
+  stadium: ['#4e9672', 0.024], parking: [null, 0.03], water: ['#b7d2e6', 0.018], bunker: ['#e8d9b0', 0.028],
 };
 function addLand(scene) {
   const asphalt = parkingMat();
@@ -1384,11 +1450,10 @@ function addLand(scene) {
       else if (kind === 'water') {
         // The long narrow NW polygon is a wetland/creek strip, not a pond:
         // brown-green and matte; real ponds are frozen pale blue, matte.
-        const wetland = Math.max(bMaxX - bMinX, bMaxZ - bMinZ) > 70;
-        material = wetland
-          ? mat('#6b7350', { roughness: 1, side: THREE.DoubleSide })
-          : mat('#b7d2e6', { roughness: 0.28, metalness: 0.02, side: THREE.DoubleSide });
-      } else if (kind === 'bunker') material = mat('#e2d0a4', { roughness: 1, side: THREE.DoubleSide });
+        // All campus ponds read blue (frozen pale blue in winter); the old
+        // >70 m size heuristic turned three real ponds olive-brown.
+        material = mat('#a9cbe4', { roughness: 0.28, metalness: 0.02, side: THREE.DoubleSide });
+      } else if (kind === 'bunker') material = mat('#e8d9b0', { roughness: 1, side: THREE.DoubleSide });
       else {
         if (!grassMats.has(kind)) grassMats.set(kind, grassMat(LAND_STYLE[kind][0]));
         material = grassMats.get(kind);
@@ -1437,7 +1502,7 @@ function addPitchMarkings(scene, poly) {
   line(-halfL, -halfW, -halfL, halfW);
   line(halfL, -halfW, halfL, halfW);
   line(0, -halfW, 0, halfW);
-  const circleGeo = new THREE.RingGeometry(6.4, 6.7, 40);
+  const circleGeo = new THREE.RingGeometry(8.85, 9.15, 48);
   circleGeo.rotateX(-Math.PI / 2);
   {
     const pos = circleGeo.attributes.position;
@@ -1452,7 +1517,7 @@ function addPitchMarkings(scene, poly) {
   circle.userData.noDrape = true;
   tag(circle, 'pitchLine');
   scene.add(circle);
-  const boxW = Math.min(26, halfW * 2 - 7);
+  const boxW = Math.min(40.32, halfW * 2 - 7);
   for (const side of [-1, 1]) {
     const gx = side * halfL; const bx = gx - side * 11;
     line(bx, -boxW / 2, bx, boxW / 2);
@@ -2128,7 +2193,12 @@ function addLampsAndBanners(scene) {
       carry = (carry + segLen) % 34;
     }
   }
-  const kept = positions.filter(([x, z]) => !inAnyBuilding(x, z) && roadEdgeDistance(x, z) >= 0.25);
+  const kept = [];
+  for (const p of positions) {
+    if (inAnyBuilding(p[0], p[1]) || roadEdgeDistance(p[0], p[1]) < 0.25) continue;
+    if (kept.some(([x, z]) => Math.hypot(x - p[0], z - p[1]) < 18)) continue;
+    kept.push(p);
+  }
   positions.length = 0; positions.push(...kept);
   LAMP_POSITIONS = positions;
   if (PLACEMENT) PLACEMENT.lamps.push(...positions.map(([x, z]) => [x, z]));
@@ -2207,17 +2277,24 @@ function addLampsAndBanners(scene) {
 // Dormers + brick chimneys on the historic sage-roof buildings, as drawn on
 // the illustrated map.
 function addRoofDetails(scene, building, height, roofColor, baseY = 0) {
-  if (!['Academic', 'Administrative'].includes(building.cat)) return;
+  const isFabiani = building.name.includes('Fabiani Hall');
+  if (!['Academic', 'Administrative'].includes(building.cat) && !isFabiani) return;
+  // Verified: Forman low-pitch roof, Sponsel charcoal roof and Furth cross
+  // roof carry no generic dormers/chimneys.
+  if (/Forman|Sponsel|Furth/.test(building.name)) return;
   const [minX, maxX, minZ, maxZ] = polyBBox(building.poly);
   const cx = (minX + maxX) / 2; const cz = (minZ + maxZ) / 2;
   if (maxX - minX < 18 || maxZ - minZ < 12) return;
   const dormerMat = mat(roofColor, { roughness: 0.92 });
   const faceMat = mat('#ece3cf');
-  const n = Math.min(5, Math.floor((maxX - minX) / 11));
+  const alongX = (maxX - minX) >= (maxZ - minZ);
+  const longLen = alongX ? maxX - minX : maxZ - minZ;
+  const n = isFabiani ? 4 : Math.min(7, Math.max(1, Math.floor(longLen / 11)));
   for (let i = 0; i < n; i += 1) {
-    const x = cx + (i - (n - 1) / 2) * 10;
-    for (const side of [-1, 1]) {
-      const z = cz + side * (maxZ - minZ) * 0.3;
+    const along = (i - (n - 1) / 2) * 10;
+    for (const side of (isFabiani ? [1] : [-1, 1])) {
+      const x = alongX ? cx + along : cx + side * (maxX - minX) * 0.3;
+      const z = alongX ? cz + side * (maxZ - minZ) * 0.3 : cz + along;
       if (!pointInPoly(x, z, building.poly)) continue;
       const dormer = new THREE.Group();
       const body = new THREE.Mesh(new THREE.BoxGeometry(1.7, 1.9, 1.5), faceMat);
@@ -2232,22 +2309,24 @@ function addRoofDetails(scene, building, height, roofColor, baseY = 0) {
       win.position.set(0, 1.0, side * 0.78);
       dormer.add(win);
       dormer.position.set(x, baseY + height + 1.15, z);
+      if (!alongX) dormer.rotation.y = Math.PI / 2;
       dormer.userData.noDrape = true;
       tag(dormer, 'dormer');
       scene.add(dormer);
     }
   }
-  for (const dx of [-0.32, 0.32]) {
-    const x = cx + dx * (maxX - minX);
-    if (!pointInPoly(x, cz, building.poly)) continue;
+  for (const dx of (isFabiani ? [] : [-0.32, 0.32])) {
+    const x = alongX ? cx + dx * (maxX - minX) : cx;
+    const chimZ = alongX ? cz : cz + dx * (maxZ - minZ);
+    if (!pointInPoly(x, chimZ, building.poly)) continue;
     const chimney = new THREE.Mesh(new THREE.BoxGeometry(1.3, 3.4, 1.3), mat('#9e5843'));
-    chimney.position.set(x, baseY + height + 3.4, cz);
+    chimney.position.set(x, baseY + height + 3.4, chimZ);
     chimney.userData.noDrape = true;
     tag(chimney, 'chimney');
     chimney.castShadow = true;
     scene.add(chimney);
     const snowCap = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.32, 1.55), mat('#edf2f7'));
-    snowCap.position.set(x, baseY + height + 5.25, cz);
+    snowCap.position.set(x, baseY + height + 5.25, chimZ);
     snowCap.userData.noDrape = true;
     scene.add(snowCap);
   }
@@ -2363,13 +2442,15 @@ function addDiamond(scene, centre, basepath, foulEastX, foulSouthZ, label) {
     dSegment(scene, 'basepaths', ax, az, bx, bz, 1.15, 0.04, '#d9b380', 'paint', 0.045);
   }
   // Warning-track arc of dirt inside the outfield fence line.
-  const mound = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 3.4, 1.0, 16), dirt);
-  mound.position.set(centre.x, heightAt(centre.x, centre.z) + 0.18, centre.z);
+  const isSoftball = basepath < 20;
+  const mound = new THREE.Mesh(
+    new THREE.CylinderGeometry(isSoftball ? 2.44 : 2.7, isSoftball ? 2.44 : 3.4, isSoftball ? 0.06 : 0.5, 16), dirt);
+  mound.position.set(centre.x, heightAt(centre.x, centre.z) + (isSoftball ? 0.04 : 0.1), centre.z);
   mound.userData.noDrape = true;
   tag(mound, 'mound');
   scene.add(mound);
   const rubber = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.1, 0.2), mat('#f2f3ee'));
-  rubber.position.set(centre.x, heightAt(centre.x, centre.z) + 0.72, centre.z);
+  rubber.position.set(centre.x, heightAt(centre.x, centre.z) + (basepath < 20 ? 0.1 : 0.38), centre.z);
   rubber.userData.noDrape = true;
   tag(rubber, 'pitchingRubber');
   scene.add(rubber);
@@ -2393,7 +2474,7 @@ function addMapFeatures(scene) {
     .sort((a, b) => a.box[0] - b.box[0]);
   if (tennisPolys.length) {
     const centres = tennisPolys.map(({ box }) => [(box[0] + box[1]) / 2, (box[2] + box[3]) / 2]);
-    const surroundMat = mat('#6b9a58', { roughness: 1, side: THREE.DoubleSide });
+    const surroundMat = mat('#2e5fa3', { roughness: 1, side: THREE.DoubleSide });
     // Two surround slabs, one per group, with the central walkway gap open.
     for (const group of [centres.slice(0, 2), centres.slice(2)]) {
       if (!group.length) continue;
@@ -2402,7 +2483,7 @@ function addMapFeatures(scene) {
       addDrapedPlane(scene, maxX - minX, 31, (minX + maxX) / 2, -73.6,
         surroundMat, 0.045, 0, 'tennisSurround');
     }
-    const courtMat = mat('#3586a3', { roughness: 0.95, side: THREE.DoubleSide });
+    const courtMat = mat('#2fa39a', { roughness: 0.95, side: THREE.DoubleSide });
     const lineMat = mat('#eef0e2', { side: THREE.DoubleSide });
     for (const [x, z] of centres) {
       addDrapedPlane(scene, 11, 23.8, x, z, courtMat, 0.06, 0, 'tennisCourt');
@@ -2532,7 +2613,7 @@ function addMapFeatures(scene) {
   if (uc) {
     // Teal roof section on the west side, kept inside the footprint
     // (x 78-112; footprint west wall x 76.5; the old slab overhung 11.5 m).
-    const teal = new THREE.Mesh(new THREE.BoxGeometry(34, 1.1, 62), mat('#3d7a6a', { roughness: 0.8 }));
+    const teal = new THREE.Mesh(new THREE.BoxGeometry(30, 1.1, 56), mat('#2f6b5e', { roughness: 0.8 }));
     teal.position.set(uc.x - 19, buildingTopY('James University Center') + 0.75, uc.z);
     teal.rotation.z = 0.04;
     teal.userData.noDrape = true;
@@ -2616,6 +2697,15 @@ function addLandmarks(scene) {
       rail.position.set(x, 8.05, 0);
       bridge.add(rail);
     }
+    // White truss diagonals along both deck sides.
+    for (const x of [-2.4, 2.4]) {
+      for (let i = 0; i < 11; i += 1) {
+        const diag = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 8.6), white);
+        diag.position.set(x, 8.05, -40 + i * 8);
+        diag.rotation.x = (i % 2 ? 1 : -1) * 0.14;
+        bridge.add(diag);
+      }
+    }
     const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.7, 31, 10), white);
     mast.position.set(0, 14.5, -14);
     mast.castShadow = true;
@@ -2646,7 +2736,7 @@ function addLandmarks(scene) {
     for (const side of [-1, 1]) {
       const disc = new THREE.Mesh(new THREE.CircleGeometry(1.6, 28),
         new THREE.MeshStandardMaterial({ map: tTex, transparent: true, side: THREE.DoubleSide, roughness: 0.6 }));
-      disc.position.set(side * 2.9, 10.5, -14);
+      disc.position.set(side * 0.85, 10.5, -14);
       disc.rotation.y = side * Math.PI / 2;
       bridge.add(disc);
     }
@@ -2686,12 +2776,25 @@ function addLandmarks(scene) {
     }
     pergola.position.set(uc.x, Math.min(
       heightAt(uc.x - 9, uc.z + 46.6), heightAt(uc.x + 9, uc.z + 46.6),
-    ) - 0.05, uc.z + 42);
+    ) - 0.05, uc.z + 34);
     pergola.userData.noDrape = true;
     tag(pergola, 'pergola');
     scene.add(pergola);
-    addTree(scene, uc.x - 34, uc.z + 52, 2.1, true);
-    addTree(scene, uc.x + 38, uc.z + 52, 1.9, true);
+    // Forecourt: concrete pad + round tables south of the entrance.
+    const forecourt = new THREE.Mesh(new THREE.BoxGeometry(30, 0.14, 12), mat('#cfc9ba', { roughness: 1 }));
+    forecourt.position.set(uc.x, heightAt(uc.x, uc.z + 40) + 0.05, uc.z + 40);
+    forecourt.userData.noDrape = true; tag(forecourt, 'jamesForecourt');
+    scene.add(forecourt);
+    for (const [tx, tz] of [[-11, 40], [-5, 43], [5, 43], [11, 40]]) {
+      const table = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 0.85, 0.1, 14), white);
+      table.position.set(uc.x + tx, heightAt(uc.x + tx, uc.z + tz) + 0.85, uc.z + tz);
+      table.userData.noDrape = true; scene.add(table);
+      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.85, 6), white);
+      leg.position.set(uc.x + tx, heightAt(uc.x + tx, uc.z + tz) + 0.42, uc.z + tz);
+      leg.userData.noDrape = true; scene.add(leg);
+    }
+    if (roadEdgeDistance(uc.x - 34, uc.z + 38) > 1) addTree(scene, uc.x - 34, uc.z + 38, 2.1, true);
+    if (roadEdgeDistance(uc.x + 38, uc.z + 38) > 1) addTree(scene, uc.x + 38, uc.z + 38, 1.9, true);
   }
 
   // T. Furth Center neoclassical portico: 4 cream columns, pediment, steps,
@@ -2720,10 +2823,24 @@ function addLandmarks(scene) {
     pediment.position.set(0, 13.15, -1.4);
     pediment.castShadow = true;
     portico.add(pediment);
-    for (let i = 0; i < 6; i += 1) {
-      const step = new THREE.Mesh(new THREE.BoxGeometry(20 - i * 0.9, 0.34, 1.15), mat('#b9b4a6'));
-      step.position.set(0, 0.18 + i * 0.34, 4.6 - i * 0.82);
+    for (let i = 0; i < 12; i += 1) {
+      const step = new THREE.Mesh(new THREE.BoxGeometry(20 - i * 0.45, 0.18, 0.62), mat('#b9b4a6'));
+      step.position.set(0, 0.1 + i * 0.18, 5.2 - i * 0.45);
       portico.add(step);
+    }
+    for (const sx of [-10.4, 10.4]) {
+      const cheek = new THREE.Mesh(new THREE.BoxGeometry(0.7, 1.5, 6.4), cream);
+      cheek.position.set(sx, 0.75, 2.6);
+      portico.add(cheek);
+      const urn = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.38, 1.0, 10), cream);
+      urn.position.set(sx, 2.0, 5.4);
+      portico.add(urn);
+    }
+    // Three dark double doors + inscription band on the entablature.
+    for (const dx of [-5.6, 0, 5.6]) {
+      const door = new THREE.Mesh(new THREE.BoxGeometry(2.4, 4.2, 0.24), mat('#2a2f33'));
+      door.position.set(dx, 2.6, -1.8);
+      portico.add(door);
     }
     const porticoY = terrainRange([
       [furth.x - 11, furth.z + 17], [furth.x + 11, furth.z + 17],
@@ -2745,7 +2862,7 @@ function addLandmarks(scene) {
     plinth.position.y = 0.57;
     plinth.castShadow = true;
     statue.add(plinth);
-    const bronze = mat('#5a4632', { metalness: 0.45, roughness: 0.5 });
+    const bronze = mat('#f2efe8', { metalness: 0.02, roughness: 0.65 }); // white stone statue
     const robe = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.62, 1.9, 10), bronze);
     robe.position.y = 2.1;
     robe.castShadow = true;
@@ -2879,14 +2996,19 @@ function addLandmarks(scene) {
   for (const [name, color] of [['Thunder Ice Arena', '#b9cbd6'], ['Athletic and Recreation Center', '#f4f4f0']]) {
     const p = place(name);
     if (!p) continue;
-    const radius = Math.min(30, Math.min(p.w, p.d) * 0.5);
+    // Shallow barrel segment: spring line at the eaves, crown ~5 m above,
+    // spanning most of the hall depth (old deep half-cylinder was buried).
+    const span = Math.min(p.w, p.d) * 0.92;
+    const rise = 5;
+    const radius = (span * span / 4 + rise * rise) / (2 * rise);
+    const theta = 2 * Math.asin((span / 2) / radius);
     const barrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(radius, radius, Math.min(95, Math.max(p.w, p.d) * 0.92), 22, 1, false, 0, Math.PI),
+      new THREE.CylinderGeometry(radius, radius, Math.min(110, Math.max(p.w, p.d) * 0.94), 26, 1, false, Math.PI / 2 - theta / 2, theta),
       mat(color, { roughness: 0.65, side: THREE.DoubleSide }),
     );
     barrel.rotation.z = Math.PI / 2;
     barrel.rotation.y = p.d > p.w ? Math.PI / 2 : 0;
-    barrel.position.set(p.x, buildingTopY(name) - radius * 0.72, p.z);
+    barrel.position.set(p.x, buildingTopY(name) + rise - radius, p.z);
     barrel.userData.noDrape = true;
     tag(barrel, 'barrelRoof');
     barrel.castShadow = true;
@@ -2908,6 +3030,23 @@ function addLandmarks(scene) {
     tag(shell, 'thunderDome');
     shell.castShadow = true;
     scene.add(shell);
+    // Enclosed inflatable dome: navy base band + closed ends + colliders.
+    const domeBase = new THREE.Mesh(new THREE.BoxGeometry(64, 2.2, 52), mat('#1b3a6b', { roughness: 0.8 }));
+    domeBase.position.set(dome.x, gy + 1.1, dome.z);
+    domeBase.userData.noDrape = true; tag(domeBase, 'thunderDomeBase');
+    scene.add(domeBase);
+    for (const dx of [-31.8, 31.8]) {
+      const end = new THREE.Mesh(new THREE.CircleGeometry(26, 24, 0, Math.PI),
+        mat('#efe9da', { roughness: 0.75, side: THREE.DoubleSide }));
+      end.rotation.y = Math.PI / 2;
+      end.position.set(dome.x + dx, gy + 1.5, dome.z);
+      end.userData.noDrape = true; tag(end, 'thunderDomeEnd');
+      scene.add(end);
+    }
+    for (let dx = -30; dx <= 30; dx += 6) {
+      addCollider(dome.x + dx, dome.z - 25.5, 2.6);
+      addCollider(dome.x + dx, dome.z + 25.5, 2.6);
+    }
     for (const dx of [-30, -10, 10, 30]) {
       for (const dz of [-24.5, 24.5]) {
         const post = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 7, 8),
@@ -2953,6 +3092,11 @@ function addLandmarks(scene) {
         tag(snowPatch, 'fountainSnow');
         scene.add(snowPatch);
       }
+      const jet = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 1.1, 3.4, 10),
+        mat('#d8ecf4', { roughness: 0.3, metalness: 0.02 }));
+      jet.position.set(feature.x, fgy + 2.8, feature.z);
+      jet.userData.noDrape = true; tag(jet, 'fountainJet');
+      scene.add(jet);
       addTree(scene, feature.x - 16, feature.z + 12, 2.0, true);
       addTree(scene, feature.x + 16, feature.z + 12, 1.8, true);
     }
@@ -2995,10 +3139,9 @@ function addLandmarks(scene) {
           map: tex, transparent: true, roughness: 0.7, side: THREE.DoubleSide,
         });
       };
-      const trineMat = lettering('TRINE');
       const angolaMat = lettering('ANGOLA');
       for (const [matWord, x, z, rotY] of [
-        [trineMat, 0, 8.35, 0], [trineMat, 8.35, 0, Math.PI / 2],
+        [angolaMat, 0, 8.35, 0], [angolaMat, 8.35, 0, Math.PI / 2],
         [angolaMat, 0, -8.35, Math.PI], [angolaMat, -8.35, 0, -Math.PI / 2],
       ]) {
         const sign = new THREE.Mesh(new THREE.PlaneGeometry(13, 3.25), matWord);
@@ -3013,6 +3156,17 @@ function addLandmarks(scene) {
       tower.userData.noDrape = true;
       tag(tower, 'waterTower');
       scene.add(tower);
+      // Separate white T tower southeast of the quad (was conflated with
+      // the ANGOLA tower into one tank carrying both names).
+      const tTower = tower.clone();
+      tTower.scale.setScalar(0.82);
+      tTower.position.set(462, heightAt(462, -52) - 0.05, -52);
+      tag(tTower, 'waterTowerT');
+      scene.add(tTower);
+      addCollider(462, -52, 6);
+      const tSign = makeLabel('T', '#16294d', 16);
+      tSign.position.set(462, heightAt(462, -52) + 33, -44);
+      scene.add(tSign);
     }
   }
 
@@ -3376,7 +3530,10 @@ function addCampusDetail(scene) {
       ? roofOverride[2] === 'pitched' || roofOverride[2] === 'gable'
       : PITCHED.has(building.cat) || (!building.cat && polyArea(building.poly) < 350);
     const glassy = building.name.includes('Best Hall') || building.name.includes('Bock Center')
-      || building.name.includes('Steel Dynamics Inc. Center');
+      || building.name.includes('Steel Dynamics Inc. Center')
+      || building.name.includes('James University Center');
+    // Sports halls: sparse high windows only, not residential floors.
+    const sportsHall = /Athletic and Recreation|Hershey|MTI Center|Thunder Ice Arena|Zollner Athletic Stadium/.test(building.name);
     const cx = building.poly.reduce((n, q) => n + q[0], 0) / building.poly.length;
     const cz = building.poly.reduce((n, q) => n + q[1], 0) / building.poly.length;
     for (let i = 0, j = building.poly.length - 1; i < building.poly.length; j = i, i += 1) {
@@ -3434,6 +3591,7 @@ function addCampusDetail(scene) {
           for (let fy = 3.15, floor = 0; fy < height - 1.15 && floor < 4; fy += 3.6, floor += 1) {
             const px = wx + nx * 0.09; const pz = wz + nz * 0.09;
             if (heightAt(px, pz) > baseY + fy - 1.25) continue; // buried on uphill side
+            if (sportsHall && fy < height - 4.6) continue;
             const lit = hash01(Math.round(wx), Math.round(wz), floor) < 0.25;
             if (floor < 2) {
               dBox(scene, 'windowReveals', wx + nx * 0.035, baseY + fy, wz + nz * 0.035,
@@ -3936,6 +4094,8 @@ function addCampusDetail(scene) {
     for (let x = minX + 23; x < maxX; x += 46) {
       for (let z = minZ + 23; z < maxZ; z += 46) {
         if (!pointInPoly(x, z, land.poly) || inBuildingFast(x, z)) continue;
+        if (roadEdgeDistance(x, z) < 0.5) continue;
+        if (spots.some(([sx, sz]) => Math.hypot(sx - x, sz - z) < 3.4)) continue;
         const gy = heightAt(x, z);
         dAdd(scene, 'parkingLightPoles', 'cyl', 'metal', x, gy + 3.7, z,
           0.22, 7.5, 0.22, yawQuat(0), '#39444a', gy - 0.04);
@@ -4859,7 +5019,7 @@ export function createWorld(scene) {
     // fields etc. get labels below with everything else
   }
   for (const place of CAMPUS_LOCATIONS) {
-    if (['Academic', 'Administrative', 'Student Life and Dining', 'Guest Housing'].includes(place.cat)) {
+    if (['Academic', 'Administrative', 'Student Life and Dining', 'Guest Housing', 'Student Residences', 'Athletics', 'Engineering'].includes(place.cat)) {
       addEntrance(scene, place);
     }
   }
@@ -4996,16 +5156,60 @@ export function createWorld(scene) {
   scene.add(goalMarker);
   addTree(scene, DELIVERY_POINT.x + 11, DELIVERY_POINT.z + 4, 1.7, true);
 
+  // Real-campus signage/details (v0.30 verification): arena fascia, ARC
+  // gable lettering, Ketner identity, Hershey wing zoning, blue
+  // directional signs at the avenue entrance, median tree row.
+  const signAt = (text, color, width, x, y, z) => {
+    const s = makeLabel(text, color, width);
+    s.position.set(x, y, z);
+    scene.add(s);
+    return s;
+  };
+  const arena = CAMPUS_LOCATIONS.find((p) => p.name.includes('Thunder Ice Arena'));
+  if (arena) {
+    signAt('THUNDER ICE ARENA', '#ffffff', 30, arena.x, heightAt(arena.x, arena.z) + 13.5, arena.z - 48);
+    const brickBase = new THREE.Mesh(new THREE.BoxGeometry(54, 3.6, 96), mat('#a34d3d', { roughness: 0.95 }));
+    brickBase.position.set(arena.x, heightAt(arena.x, arena.z) + 1.6, arena.z);
+    brickBase.userData.noDrape = true; tag(brickBase, 'arenaBrickBase');
+    scene.add(brickBase);
+  }
+  const arc = CAMPUS_LOCATIONS.find((p) => p.name.includes('Athletic and Recreation'));
+  if (arc) signAt('TRINE', '#16294d', 26, arc.x, heightAt(arc.x, arc.z) + 19, arc.z - 40);
+  const hershey = CAMPUS_LOCATIONS.find((p) => p.name.includes('Hershey Hall'));
+  if (hershey) {
+    signAt('KETNER SPORTS CENTER', '#e8c766', 24, hershey.x, heightAt(hershey.x, hershey.z) + 12, hershey.z - 30);
+    const southWing = new THREE.Mesh(new THREE.BoxGeometry(72, 4.2, 3), mat('#a34d3d', { roughness: 0.95 }));
+    southWing.position.set(hershey.x, heightAt(hershey.x, hershey.z) + 2, hershey.z + 58);
+    southWing.userData.noDrape = true; tag(southWing, 'hersheyBrickWing');
+    scene.add(southWing);
+    const eastWing = new THREE.Mesh(new THREE.BoxGeometry(3, 6, 110), mat('#efe9da', { roughness: 0.9 }));
+    eastWing.position.set(hershey.x + 38, heightAt(hershey.x, hershey.z) + 3, hershey.z);
+    eastWing.userData.noDrape = true; tag(eastWing, 'hersheyEastWing');
+    scene.add(eastWing);
+  }
+  for (const [sx, sz, label] of [[372, -372, 'ADMISSIONS ->'], [400, -372, '<- ATHLETICS'], [386, -330, 'WELCOME CENTER ->']]) {
+    if (roadEdgeDistance(sx, sz) < 0.4) continue;
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 2.4, 6), mat('#39444a'));
+    pole.position.set(sx, heightAt(sx, sz) + 1.2, sz);
+    pole.userData.noDrape = true; scene.add(pole);
+    signAt(label, '#9fd0ff', 7, sx, heightAt(sx, sz) + 2.7, sz);
+  }
+  for (let mz = -380; mz < -250; mz += 22) {
+    if (roadEdgeDistance(385.8, mz) > -0.5 && !inAnyBuilding(385.8, mz)) {
+      addTree(scene, 385.8, mz, 1.5, mz % 44 === 0);
+    }
+  }
   const boundaryMat = mat('#5c8a4e', { transparent: true, opacity: 0.55 });
   const boundarySegments = [];
+  const boundaryClear = (x, z) => roadEdgeDistance(x, z) > 2;
   for (const x of [-GAME_CONFIG.world.boundary, GAME_CONFIG.world.boundary]) {
     for (let z = -GAME_CONFIG.world.depthBoundary; z < GAME_CONFIG.world.depthBoundary; z += 16) {
-      boundarySegments.push([x, z + 8, 1.4, 16.2]);
+      if (boundaryClear(x, z + 8)) boundarySegments.push([x, z + 8, 1.4, 16.2]);
     }
   }
   for (const z of [-GAME_CONFIG.world.depthBoundary, GAME_CONFIG.world.depthBoundary]) {
     for (let x = -GAME_CONFIG.world.boundary; x < GAME_CONFIG.world.boundary; x += 16) {
-      boundarySegments.push([x + 8, z, 16.2, 1.4]);
+      if (boundaryClear(x + 8, z)) boundarySegments.push([x + 8, z, 16.2, 1.4]);
     }
   }
   const boundary = new THREE.InstancedMesh(

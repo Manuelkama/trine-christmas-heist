@@ -4,7 +4,7 @@ export const PLAYER_REFERENCE_HEIGHT_METERS = 1.95;
 
 export const GAME_CONFIG = {
   title: 'TRINE: THE CHRISTMAS HEIST',
-  version: '0.27.0',
+  version: '0.30.0',
   maxPlayers: 12,
   minPlayers: 4,
   matchSeconds: 10 * 60,

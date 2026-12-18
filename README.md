@@ -2,8 +2,33 @@
 
 A browser-based 3D stealth and objective game set in a stylized interpretation of Trine University's Angola campus.
 
-**Current build:** `0.29.0` — main menu redesign (characters left with a
-live 3D stage, modes right, Apple Liquid Glass UI).
+**Current build:** `0.30.0` — real-campus verification upgrade (six-area
+audit against official map data, prior Street View reference notes and
+web-verified facts; no map imagery copied into the game).
+
+## v0.30.0 — real-campus verification
+
+- Pitched roofs actually pitch: subdivided roof caps (hip roofs were
+  flat, MTI gable warped/floating); Forman low-pitch; dormers oriented
+  to each building's long axis, Fabiani 4 south dormers, none invented
+  on Forman/Sponsel/Furth.
+- Glass facades have glass: Best/James/Bock/SDI curtain wall with
+  blue-grey panes, white mullions, brick piers, grey band.
+- Ponds all blue; tennis blue surround/turquoise courts; bunkers
+  #E8D9B0; James teal roof #2F6B5E, pergola attached, forecourt tables,
+  trees out of Thunder Drive; bridge truss + T discs mounted on mast.
+- Thunder Dome enclosed (navy base, closed ends, colliders); ARC/Ice
+  Arena shallow barrels springing at eaves; sports halls sparse high
+  windows; entrances for residences/athletics; Ketner signage and
+  Hershey wing zoning; arena fascia + brick base; ARC TRINE sign.
+- Two water towers separated (ANGOLA near Furth, T tower SE of quad);
+  Furth white statue, 12 steps, cheek walls/urns, 3 dark doors.
+- Roads darker winter asphalt, no centre dashes on divided University
+  Avenue, sidewalks on major streets, lamp dedupe <18 m, parking
+  light poles clear of stalls, boundary hedge gaps at roads/rail.
+- Weaver regulation markings (9.15 m circle, 40.32 m box), softball
+  flat pitching circle, lower baseball mound, fountain ice jet,
+  blue directional signs, University Avenue median trees.
 
 ## v0.29.0 — main menu redesign
 

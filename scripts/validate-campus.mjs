@@ -31,7 +31,7 @@ for (const [label, point] of [['Player start', PLAYER_START], ['Delivery point',
   assert.equal(blockers.length, 0, `${label} must not be inside a building footprint.`);
 }
 
-assert.equal(GAME_CONFIG.version, '0.27.0', 'Version must be 0.27.0.');
+assert.equal(GAME_CONFIG.version, '0.30.0', 'Version must be 0.30.0.');
 assert.ok(CAMPUS_ROADS.some((r) => r.name === 'Thunder Drive'), 'Thunder Drive must exist.');
 assert.ok(!CAMPUS_ROADS.some((r) => r.name === 'Thunder Avenue'), 'Thunder Avenue must not exist.');
 for (const lot of CAMPUS_LOCATIONS.filter((l) => l.kind === 'parking')) {
