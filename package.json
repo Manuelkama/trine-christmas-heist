@@ -1,0 +1,21 @@
+{
+  "name": "trine-christmas-heist",
+  "private": true,
+  "version": "0.23.2",
+  "type": "module",
+  "description": "A browser-based 3D campus stealth game prototype using a satellite-reference-based Trine Angola campus reconstruction.",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "test": "vitest run",
+    "validate:campus": "node scripts/validate-campus.mjs"
+  },
+  "dependencies": {
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "vite": "^7.1.0",
+    "vitest": "^3.2.4"
+  }
+}
