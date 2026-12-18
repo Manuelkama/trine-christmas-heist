@@ -1,3 +1,5 @@
+> **SUPERSEDED (v0.35.0):** this document describes the obsolete 0.3.1 hand-digitized 14-road campus. Current geometry is real Overture/OSM data at 1 unit = 1 m; see `FORENSIC-CAMPUS-ANALYSIS-v0.35.0.md` and README. `campus-roads.csv` is likewise a 0.3.1 artifact.
+
 # Trine Angola Campus Reconstruction — Build 0.3.1
 
 ## What changed in 0.3.1

@@ -2,10 +2,55 @@
 
 A browser-based 3D stealth and objective game set in a stylized interpretation of Trine University's Angola campus.
 
-**Current build:** `0.34.0` — placement-sense audit, sealed Depot
-Grill Party with a full NPC crowd, proper speakers, public party
-(no code, max 12), chat feed, right-side emotes, Blondie removed
-(back to 8 characters), and adaptive performance for smooth play.
+**Current build:** `0.35.0` — forensic campus fixes from the five-area
+audit (map layers, buildings, landscape, roads/parking, sports):
+barrel-roof fins removed, Thunder Dome hollow with collided ends,
+stadium terraces, Quest Hall footprint, road-aware entrances,
+aisle-derived parking with reserved accessible stalls, yellow masked
+centreline, Maumee signs/crossings, official layer memberships in
+`cats[]`, 19 FAC facility POIs. Full evidence and honest limits in
+`FORENSIC-CAMPUS-ANALYSIS-v0.35.0.md`. Party/menu/mobile/music/
+multiplayer/scooters unchanged from v0.34.0.
+
+## v0.35.0 — Forensic campus fixes
+- Barrels open-ended with segment end caps clamped to footprints
+  (fins hung 55-116 m below eaves); flat-roof units inside footprints.
+- Thunder Dome hollow base band + interior turf, colliders all sides,
+  fixed lettering; stadium stepped terraces (bench rows were inside
+  the stand box), press box on legs with glass + lettering, floodlight
+  lamp grids, scoreboard face with score/clock blocks.
+- Quest Hall inferred 26x17 m footprint (labelled inference) +
+  entrance; Bock/SDI entrances off their party wall; road-aware
+  entrance scoring with pins (MTI/James/ARC/Hershey/Ice), 34 primary
+  + 3 secondary entrances, 0 approaches inside another building.
+- Height records corrected (Ford 11, Reiners 8.5, Taylor 9.5,
+  Ingledue 5.5); window storey rows decoupled from the 11 m cliff;
+  MTI true gable ridge; fixed wall signage replaces billboards
+  (MTI/ARC/Hershey/Ice/Dome/entry/directional/T-tower).
+- Parking stalls flank real service aisles: 2,609 stalls, 1,251 fleet
+  + 10 hero cars, 0 car centres on service aisles (was 555). Lot 19
+  17 stalls, Lot 7 22, Lot 23+25 390, Lot 11 39. 94 accessible stalls
+  (4 van) reserved empty, hatched access aisles, ISA glyphs + signs.
+  35 lot ground signs (19 official + 16 unnamed PARKING).
+- Yellow centreline masked at junctions/zebras (682 dashes); 47 street
+  signs with Maumee repeats on the campus frontage; 7 marked Maumee
+  crossings (28 zebras total); STOP/speed/pedestrian sign legends;
+  sidewalks on the campus-core hierarchy, University Avenue outer only.
+- Hedges dense-sampled incl. end blobs, shrink-to-fit, per-blob
+  terrain, collider chain ~1.6 m; ornamental pines clear the footway
+  (>1.45 m); both festive tree pairs placed; ponds level ice with
+  shoreline; grass patches above land tints with rotated rim checks.
+- Data: official layers preserved in `cats[]` (63 memberships,
+  Campus Tour 14, Engineering 4), 19 FAC facilities as child POIs
+  (labels + minimap dots), James label disambiguated.
+- Furth steps/urns off Maumee, doors on the wall, inscription;
+  Jannen mound 18.44 m + warning track/backstop mesh/foul poles;
+  Weaver 16.5 m penalty box, 11 m spot, goal nets; tennis net/tape,
+  regulation doubles lines, fence posts/gates/colliders; water-tower
+  collider + taper braces; banners 66 on 222 lamps (docs corrected).
+- Verify: `npm run validate:campus`, `npm test` (63), `npm run build`,
+  `npm run sim:headless`, `npm run audit:map`. Numeric evidence only;
+  visual verdict still needs a playtest screenshot.
 
 ## v0.34.0 — Placement, public party, NPC crowd, performance
 - Party placement audit is numeric: 164 items checked, 0 floating,
@@ -411,7 +456,7 @@ The current prototype is local single-player. The UI deliberately labels party c
 
 ## Campus map reference
 
-Since v0.4.0 the geometry is real map data, not hand-digitized estimates: building footprints and road/path centre-lines come from Overture Maps (OpenStreetMap / Microsoft ML Buildings, release 2026-12-16.0, ODbL), and place names, categories and positions come from Trine University's own campus-map data. Coordinates are in `src/game/campus-data.js` (1 game unit = 2 m horizontally, origin 41.6313N 85.0097W, X east, Z south). Building heights are plausible estimates, trees sit on green areas from aerial imagery rather than surveyed positions, and interiors are not modelled. This is still a stylized game world, not a navigation tool.
+Since v0.4.0 the geometry is real map data, not hand-digitized estimates: building footprints and road/path centre-lines come from Overture Maps (OpenStreetMap / Microsoft ML Buildings, release 2026-12-16.0, ODbL), and place names, categories and positions come from Trine University's own campus-map data. Coordinates are in `src/game/campus-data.js` (1 game unit = 1 m horizontally, origin 41.6313N 85.0097W, X east, Z south). Building heights are plausible estimates, trees sit on green areas from aerial imagery rather than surveyed positions, and interiors are not modelled. This is still a stylized game world, not a navigation tool.
 
 - Trine University, [2022 Campus Map PDF](https://www.trine.edu/campus-life/images/2022-campus-map.pdf).
 - Trine University, [Interactive Campus Map](https://map.trine.edu/).

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GAME_CONFIG, TREE_SPAWNS, DELIVERY_POINT, KISKO_TYPES, CAMPUS_LOCATIONS, CAMPUS_ROADS, SHRINE_POSITIONS, SIGNAL_POSITIONS, BUILDINGS } from './config.js';
+import { GAME_CONFIG, TREE_SPAWNS, DELIVERY_POINT, KISKO_TYPES, CAMPUS_LOCATIONS, CAMPUS_ROADS, SHRINE_POSITIONS, SIGNAL_POSITIONS, BUILDINGS , CAMPUS_FACILITIES } from './config.js';
 import { createWorld, createChristmasTree, createKiskoShrine, heightAt } from './world.js';
 import { CAMPUS_LAND } from './campus-data.js';
 import { createPlayer } from './player.js';
@@ -878,7 +878,10 @@ export class Game {
       .filter((entry) => entry.distance < 85)
       .sort((a, b) => a.distance - b.distance);
     const nearbyLabels = [
-      ...withDistance.filter((entry) => !entry.item.isLot).slice(0, 5),
+      ...withDistance.filter((entry) => !entry.item.isLot && !entry.item.isFacility).slice(0, 5),
+      // Facility POIs: at most two, only very close, never crowding out
+      // building labels.
+      ...withDistance.filter((entry) => entry.item.isFacility && entry.distance < 45).slice(0, 2),
       ...withDistance.filter((entry) => entry.item.isLot),
     ];
     const visibleLabels = new Set(nearbyLabels.map((entry) => entry.item));
@@ -1172,6 +1175,22 @@ export class Game {
         ctx.fillText(label, x + 1, y - h / 2 - 5);
         ctx.fillStyle = '#22303c';
         ctx.fillText(label, x, y - h / 2 - 6);
+      }
+    }
+    // Facility POIs: small teal dots, tiny label only when close.
+    for (const fac of CAMPUS_FACILITIES) {
+      const dist = Math.hypot(fac.x - px, fac.z - pz);
+      if (dist > 150) continue;
+      const x = mapX(fac.x); const y = mapY(fac.z);
+      ctx.fillStyle = '#2a9d8f';
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      if (dist < 110) {
+        ctx.font = '600 11px -apple-system, Arial, sans-serif';
+        ctx.fillStyle = 'rgba(255,255,255,0.85)';
+        ctx.fillText(fac.name, x + 1, y - 8);
+        ctx.fillStyle = '#1d5c52';
+        ctx.fillText(fac.name, x, y - 9);
       }
     }
     const clampToEdge = (x, y) => [Math.max(20, Math.min(width - 20, x)), Math.max(20, Math.min(height - 20, y))];

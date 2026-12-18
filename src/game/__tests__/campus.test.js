@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BUILDINGS, CAMPUS_LOCATIONS, CAMPUS_ROADS, DELIVERY_POINT, GAME_CONFIG, PLAYER_START, TREE_SPAWNS } from '../config.js';
+import { BUILDINGS, CAMPUS_FACILITIES, CAMPUS_LOCATIONS, CAMPUS_ROADS, DELIVERY_POINT, GAME_CONFIG, PLAYER_START, TREE_SPAWNS } from '../config.js';
 import { GUARD_ROUTES } from '../guards.js';
 import { CAMPUS_LAND } from '../campus-data.js';
 import { HEIGHT_OVERRIDES, ROOF_OVERRIDES } from '../world.js';
@@ -66,8 +66,8 @@ describe('v0.27.0 map verification', () => {
     return best;
   };
 
-  it('is version 0.34.0', () => {
-    expect(GAME_CONFIG.version).toBe('0.34.0');
+  it('is version 0.35.0', () => {
+    expect(GAME_CONFIG.version).toBe('0.35.0');
   });
 
   it('names the campus road Thunder Drive, Park Avenue only east of College', () => {
@@ -81,16 +81,50 @@ describe('v0.27.0 map verification', () => {
     }
   });
 
-  it('every building location has a same-named footprint (Quest allowlisted)', () => {
+  it('every building location has a same-named footprint (Quest inferred)', () => {
     for (const place of CAMPUS_LOCATIONS.filter((l) => l.kind === 'building')) {
       const matches = BUILDINGS.filter((b) => b.name === place.name);
-      if (place.name === 'Quest Hall') {
-        expect(matches).toHaveLength(0); // documented: no footprint exists
-        continue;
-      }
       expect(matches.length, place.name).toBeGreaterThanOrEqual(1);
       const nearest = Math.min(...matches.map((b) => distToPoly(place.x, place.z, b.poly)));
-      expect(nearest, `${place.name} point to footprint`).toBeLessThanOrEqual(6);
+      // Quest Hall's footprint is a labelled inference offset east of
+      // its official point to clear the service drive.
+      expect(nearest, `${place.name} point to footprint`)
+        .toBeLessThanOrEqual(place.name === 'Quest Hall' ? 12 : 6);
+    }
+  });
+
+  it('preserves official layer memberships in cats[]', () => {
+    expect(CAMPUS_LOCATIONS.reduce((n, l) => n + l.cats.length, 0)).toBe(63);
+    expect(CAMPUS_LOCATIONS.filter((l) => l.cats.includes('Campus Tour'))).toHaveLength(14);
+    expect(CAMPUS_LOCATIONS.filter((l) => l.cats.includes('Engineering'))).toHaveLength(4);
+    expect(CAMPUS_LOCATIONS.find((l) => l.name === 'Quest Hall').cats).toEqual([]);
+    expect(CAMPUS_LOCATIONS.find((l) => l.name === 'Fabiani Hall').cats)
+      .toEqual(['Campus Tour']);
+  });
+
+  it('has 19 nested FAC facilities with resolvable parents', () => {
+    expect(CAMPUS_FACILITIES).toHaveLength(19);
+    for (const fac of CAMPUS_FACILITIES) {
+      expect(CAMPUS_LOCATIONS.some((l) => l.name === fac.parent), fac.name).toBe(true);
+    }
+  });
+
+  it('height records match effective mesh heights', () => {
+    const effective = (place) => {
+      const matches = BUILDINGS.filter((b) => b.name === place.name);
+      const containing = matches.find((b) => pointInPoly(place.x, place.z, b.poly));
+      const target = containing || matches[0];
+      const override = HEIGHT_OVERRIDES.find(([n]) => target.name.includes(n));
+      return override ? override[1] : target.h;
+    };
+    for (const name of ['Ford Hall', 'Reiners Hall/Stadium Hall', 'Taylor Hall',
+      'Ingledue Villas', 'Quest Hall', 'Thunder Dome']) {
+      const place = CAMPUS_LOCATIONS.find((l) => l.name === name);
+      if (name === 'Thunder Dome') {
+        expect([place.w, place.d]).toEqual([64, 52]);
+      } else {
+        expect(place.h, name).toBe(effective(place));
+      }
     }
   });
 

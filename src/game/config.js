@@ -4,7 +4,7 @@ export const PLAYER_REFERENCE_HEIGHT_METERS = 1.95;
 
 export const GAME_CONFIG = {
   title: 'TRINE: THE CHRISTMAS HEIST',
-  version: '0.34.0',
+  version: '0.35.0',
   maxPlayers: 12,
   minPlayers: 4,
   matchSeconds: 10 * 60,
@@ -108,6 +108,21 @@ patchedFootprints.push({
   name: 'Trine Family Training Center', cat: 'Athletics', h: 8, holes: [],
   poly: rectPoly(-21.1, -26.9, 12.9, -4.9),
 });
+// Quest Hall (v0.35.0 forensic fix): the only building-kind location with
+// no footprint at all - a label floating over Lot 26 asphalt. No surveyed
+// outline exists in the data, so this is a SENSIBLE INFERRED footprint,
+// labelled as such: the record's own 26x17 m extent, shifted east so its
+// west wall clears the service drive that runs through the official point
+// (-211.9,-394; drive centreline x~-218.5 there, ribbon edge x~-215.5) and
+// north so it clears the unnamed house to the south-east. Verified by
+// sampling: 0 footprint samples inside another building or on a road
+// ribbon. It sits on the Lot 26 parking polygon, so stall generation
+// (which rejects stalls inside buildings) automatically keeps cars out.
+// Replace with a surveyed outline if one is ever sourced.
+patchedFootprints.push({
+  name: 'Quest Hall', cat: 'Health and Services', h: 5.5, holes: [],
+  poly: rectPoly(-213, -400.5, -187, -383.5),
+});
 
 // Location record fixes: heights synced to effective building heights,
 // borrowed w/d replaced with each place's own extent, Ryan Tennis is courts
@@ -123,23 +138,125 @@ const LOCATION_FIXES = {
   'Jim and Joan Bock Center for Innovation and Biomedical Engineering': { w: 8, d: 16, h: 11 },
   'John and Mary Pellegrino Student Design Center': { w: 22, d: 52, h: 11 },
   'Keith E. Busse/Steel Dynamics Inc. Athletic and Recreation Center (ARC)': { w: 113, d: 75, h: 16 },
-  'Quest Hall': { w: 26, d: 17, h: 5.5 },
-  'Reiners Hall/Stadium Hall': { h: 11 },
-  'Rick L. and Vicki L. James University Center': { h: 11 },
+  // Quest is in NO official layer and its description is the Campus
+  // Health Center; 'Student Life and Dining' had no source basis.
+  'Quest Hall': { w: 26, d: 17, h: 5.5, cat: 'Health and Services' },
+  // Record heights synced to effective mesh heights (v0.35.0): Reiners
+  // renders at the 8.5 m override, Ford at 11 m, Taylor at 9.5 m, and
+  // Ingledue's point block is the 5.5 m block, not the 8.5 m west block.
+  'Reiners Hall/Stadium Hall': { h: 8.5 },
+  'Ford Hall': { h: 11 },
+  'Taylor Hall': { h: 9.5 },
+  // 'UNIVERSITY CENTER' collided with University Center Apartments.
+  'Rick L. and Vicki L. James University Center': { h: 11, label: 'JAMES UNIVERSITY CENTER' },
+  'Thunder Dome': { w: 64, d: 52 },
   'Ryan Tennis Center': { kind: 'tennis', w: 105, d: 25, h: 0.2 },
   'Steel Dynamics Inc. Center for Engineering and Computing': { w: 22, d: 16, h: 11 },
   'T. Furth Center for Performing Arts': { h: 12 },
   'Thunder Ice Arena': { h: 15 },
   'Trine Family Training Center': { w: 34, d: 22, h: 8 },
-  'Ingledue Villas': { h: 8.5 },
+  'Ingledue Villas': { h: 5.5 },
   'Lot 7': { x: 212, z: -337 },
   'Lot 8': { x: 428, z: -456 },
   'Lot 10': { x: 236, z: -313 },
 };
-// 60 official Trine Angola locations (names/categories/positions from map.trine.edu).
-export const CAMPUS_LOCATIONS = CAMPUS_LOCATION_DATA.map((place) => (
-  LOCATION_FIXES[place.name] ? { ...place, ...LOCATION_FIXES[place.name] } : place
-));
+// Official map layers (map.trine.edu ULAY sets, forensic Area 1): a
+// location can sit in several layers at once (63 memberships over 40
+// locations), so membership is stored as cats[] exactly as sourced and
+// cat is kept only as the documented primary used for palettes/labels.
+// Campus Tour (14) and Engineering (4) exist only in cats[] - no UI reads
+// them yet, but the data no longer throws them away. Documented
+// inferences where cat has no layer basis: Fabiani Hall -> Student
+// Residences (description-based; source layer is Campus Tour only),
+// Quest Hall -> Health and Services (in no layer; Campus Health Center),
+// the 19 lots -> Parking (game category; source lots are unlayered).
+// The 60 records are the Campus Map selectable set; the source also has
+// a 61st building (Brooks, Fort Wayne - correctly excluded) and 19 nested
+// facilities (CAMPUS_FACILITIES below).
+const LAYER_MEMBERS = {
+  Academic: ['Best Hall', 'Fawick Hall', 'Ford Hall',
+    'Jim and Joan Bock Center for Innovation and Biomedical Engineering',
+    'John and Mary Pellegrino Student Design Center', 'Shambaugh Hall',
+    'Steel Dynamics Inc. Center for Engineering and Computing',
+    'T. Furth Center for Performing Arts', 'Taylor Hall'],
+  Administrative: ['C.W. Sponsel Administration Center', 'Campus Operations',
+    'Capri Hall', 'Forman Hall/Trine Welcome Center', 'Reiners Hall/Stadium Hall',
+    'Rick L. and Vicki L. James University Center', 'Shambaugh Hall'],
+  Athletics: ['Fred Zollner Athletic Stadium', 'Hershey Hall', 'Jannen Field',
+    'Keith E. Busse/Steel Dynamics Inc. Athletic and Recreation Center (ARC)',
+    'MTI Center', 'Ryan Tennis Center', 'SportONE/Parkview Softball Field',
+    'Thunder Dome', 'Thunder Ice Arena', 'Trine Family Training Center',
+    'Weaver Soccer Field', 'Zollner Golf Course'],
+  'Campus Tour': ['Fabiani Hall', 'Fawick Hall', 'Ford Hall',
+    'Forman Hall/Trine Welcome Center', 'Fred Zollner Athletic Stadium',
+    'Hershey Hall',
+    'Keith E. Busse/Steel Dynamics Inc. Athletic and Recreation Center (ARC)',
+    'Moyer Apartments', 'MTI Center', 'Reiners Hall/Stadium Hall',
+    'Rick L. and Vicki L. James University Center', 'Ryan Tennis Center',
+    'Steel Dynamics Inc. Center for Engineering and Computing',
+    'Widmann Apartments'],
+  Engineering: ['Fawick Hall',
+    'Jim and Joan Bock Center for Innovation and Biomedical Engineering',
+    'John and Mary Pellegrino Student Design Center',
+    'Steel Dynamics Inc. Center for Engineering and Computing'],
+  'Guest Housing': ['Fred Zollner Athletic Stadium', 'Trine Guest Cottage'],
+  'Student Life and Dining': ['Ford Hall',
+    'Rick L. and Vicki L. James University Center',
+    'Steel Dynamics Inc. Center for Engineering and Computing', 'The Depot Grill'],
+  'Student Residences': ['Bukoff Apartments', 'Ingledue Villas',
+    'Moss Street Apartments', 'Moyer Apartments', 'Reiners Hall/Stadium Hall',
+    'Seculoff Apartments', 'Summit Street Apartments', 'Trine Villas',
+    'University Center Apartments', 'Widmann Apartments', 'Wilson Apartments'],
+};
+const catsFor = (name) => Object.entries(LAYER_MEMBERS)
+  .filter(([, members]) => members.includes(name)).map(([layer]) => layer);
+// 60 Campus Map locations (names/positions official; primary cat derived,
+// full layer membership in cats[]).
+export const CAMPUS_LOCATIONS = CAMPUS_LOCATION_DATA.map((place) => {
+  const fixed = LOCATION_FIXES[place.name]
+    ? { ...place, ...LOCATION_FIXES[place.name] } : place;
+  return { ...fixed, cats: catsFor(place.name) };
+});
+// The 19 nested facilities (FAC) from the official map data: no geometry
+// of their own, selectable in the source via their parent building. Here
+// they are child POIs of the parent (label/minimap only, no new meshes).
+const FACILITY_RECORDS = [
+  ['Club Z', 'MTI Center'],
+  ['Fabiani Theatre', 'Rick L. and Vicki L. James University Center'],
+  ['Ketner Sports Center', 'Hershey Hall'],
+  ['Makerspace Innovation Learning Lab (MILL)',
+    'Steel Dynamics Inc. Center for Engineering and Computing'],
+  ['Mark and Sarah Music / Ruoff Mortgage Esports Arena', 'Best Hall'],
+  ['Metal Technologies Health and Fitness Center', 'Fred Zollner Athletic Stadium'],
+  ['Podcast Studio', 'Taylor Hall'],
+  ['Ryan Concert Hall', 'T. Furth Center for Performing Arts'],
+  ['Ryan Pro Shop', 'MTI Center'],
+  ['Ryan Skywalk', 'Fred Zollner Athletic Stadium'],
+  ['Shive Field', 'Fred Zollner Athletic Stadium'],
+  ["Storm's A-Brewing", 'Steel Dynamics Inc. Center for Engineering and Computing'],
+  ['The Bean Counter', 'Ford Hall'],
+  ['The LINK', 'Rick L. and Vicki L. James University Center'],
+  ['Trine Bowling Alley', 'MTI Center'],
+  ['Trine Broadcasting Network', 'Rick L. and Vicki L. James University Center'],
+  ['Trine University Bookstore', 'Rick L. and Vicki L. James University Center'],
+  ['Wells Theater', 'Taylor Hall'],
+  ['Whitney Commons Café', 'Rick L. and Vicki L. James University Center'],
+];
+export const CAMPUS_FACILITIES = FACILITY_RECORDS.map(([name, parent], index) => {
+  const host = CAMPUS_LOCATIONS.find((place) => place.name === parent);
+  // Deterministic small offset around the parent point so sibling POIs do
+  // not stack on one spot; the marker means "inside this building".
+  const siblings = FACILITY_RECORDS.filter(([, p]) => p === parent).length;
+  const slot = FACILITY_RECORDS.slice(0, index).filter(([, p]) => p === parent).length;
+  const angle = siblings > 1 ? (slot / siblings) * Math.PI * 2 : 0;
+  const radius = siblings > 1 ? Math.min(16, 6 + siblings * 2.5) : 0;
+  return {
+    id: `fac-${index + 1}`, name, parent, kind: 'facility',
+    x: host.x + Math.cos(angle) * radius,
+    z: host.z + Math.sin(angle) * radius,
+    hostX: host.x, hostZ: host.z,
+  };
+});
 // Real building footprints (Overture Maps / OSM) with the v0.27.0 splits and
 // additions above, extruded in world.js.
 export const BUILDINGS = patchedFootprints;

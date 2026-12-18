@@ -78,7 +78,7 @@ export function mountApp(root) {
                 <p class="room-public-note">Public party &middot; up to 12 players &middot; no code needed</p>
                 <p class="room-status" id="room-status">Solo vs AI by default. Host or join a room to see friends on campus (needs internet).</p>
               </div>
-              <p class="simple-menu-foot">WASD to move · Shift to sprint · Space to jump · E off a scooter · v0.34.0</p>
+              <p class="simple-menu-foot">WASD to move · Shift to sprint · Space to jump · E off a scooter · v0.35.0</p>
             </section>
           </div>
         </div>

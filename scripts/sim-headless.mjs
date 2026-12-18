@@ -144,7 +144,7 @@ assert.ok(party.screen && party.screen.name === 'party-screen', 'TIP THE DJ / DE
 assert.ok(Math.abs(party.groundYAt(269.5, -282) - party.audit.danceFloorTop) < 1e-9, 'feet on dance tile top');
 assert.ok(Math.abs(party.groundYAt(263.5, -275) - party.audit.floorTop) < 1e-9, 'feet on wood floor top');
 assert.ok(Math.abs(party.dj.group.position.y - (party.floorY + 0.18 - 0.025)) < 1e-9, 'DJ soles on stage');
-console.log(`party v0.34.0: perimeter ${party.audit.perimeter.outsideBlocked}/${party.audit.perimeter.outsideTested} blocked, screen ok, floorTop ${party.audit.floorTop.toFixed(2)} danceTop ${party.audit.danceFloorTop.toFixed(2)}`);
+console.log(`party v0.35.0: perimeter ${party.audit.perimeter.outsideBlocked}/${party.audit.perimeter.outsideTested} blocked, screen ok, floorTop ${party.audit.floorTop.toFixed(2)} danceTop ${party.audit.danceFloorTop.toFixed(2)}`);
 assert.equal(party.dj.sign.name, 'dj-glenn-sign');
 assert.equal(party.dj.beams.length, 3);
 assert.equal(party.audit.placement.floating, 0, 'party nothing floating');

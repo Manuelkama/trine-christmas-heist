@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KENNEY_CARS, KENNEY_COLORMAP } from './kenney-cars.js';
-import { BUILDINGS, CAMPUS_LOCATIONS, CAMPUS_ROADS, DELIVERY_POINT, ENTRY_SIGN_POSITION, GAME_CONFIG, PARKING_AREAS, PLAYER_START, SHRINE_POSITIONS, SIGNAL_POSITIONS, TREE_SPAWNS } from './config.js';
+import { BUILDINGS, CAMPUS_FACILITIES, CAMPUS_LOCATIONS, CAMPUS_ROADS, DELIVERY_POINT, ENTRY_SIGN_POSITION, GAME_CONFIG, PARKING_AREAS, PLAYER_START, SHRINE_POSITIONS, SIGNAL_POSITIONS, TREE_SPAWNS } from './config.js';
 import { CAMPUS_TREES, CAMPUS_LAND, CAMPUS_FEATURES, CAMPUS_ELEVATION } from './campus-data.js';
 // Real terrain height (metres, relative to spawn) from the USGS NED grid.
 export function heightAt(x, z) {
@@ -140,6 +140,66 @@ function roadEdgeDistance(x, z, filter = () => true) {
   }
   return best;
 }
+// Nearest road/path edge with its class, for entrance scoring (a footway
+// at the door is good; a carriageway at the door is not).
+function nearestRoad(x, z) {
+  let best = { d: Infinity, cls: null, name: null };
+  for (const seg of ROAD_SEGMENTS) {
+    if (seg.subtype === 'rail') continue;
+    if (x < seg.minX - seg.half - 30 || x > seg.maxX + seg.half + 30
+      || z < seg.minZ - seg.half - 30 || z > seg.maxZ + seg.half + 30) continue;
+    const dx = seg.bx - seg.ax; const dz = seg.bz - seg.az;
+    let t = ((x - seg.ax) * dx + (z - seg.az) * dz) / ((dx * dx + dz * dz) || 1);
+    t = Math.max(0, Math.min(1, t));
+    const d = Math.hypot(x - (seg.ax + t * dx), z - (seg.az + t * dz)) - seg.half;
+    if (d < best.d) best = { d, cls: seg.cls, name: seg.name };
+  }
+  return best;
+}
+// Treated intersections (shared nodes of differently-named streets),
+// computed once and shared by dash masking, curb gaps and the detail
+// pass so all three agree on where junctions are. University Avenue
+// (unclassified in the data) is included since v0.35.0: its Maumee/Gale
+// junctions previously got no treatment at all.
+let INTERSECTIONS_CACHE = null;
+function computeIntersections() {
+  if (INTERSECTIONS_CACHE) return INTERSECTIONS_CACHE;
+  const streets = CAMPUS_ROADS.filter(
+    (r) => ['primary', 'residential', 'tertiary', 'unclassified'].includes(r.cls),
+  );
+  const nodes = new Map();
+  for (const road of streets) {
+    road.points.forEach(([x, z], i) => {
+      const key = `${Math.round(x * 2)},${Math.round(z * 2)}`;
+      if (!nodes.has(key)) nodes.set(key, { x, z, arms: [] });
+      for (const other of [road.points[i - 1], road.points[i + 1]]) {
+        if (!other) continue;
+        const dx = other[0] - x; const dz = other[1] - z;
+        const dl = Math.hypot(dx, dz);
+        if (dl < 4) continue;
+        nodes.get(key).arms.push({
+          name: road.name, width: road.width, dx: dx / dl, dz: dz / dl,
+        });
+      }
+    });
+  }
+  const intersections = [];
+  for (const node of nodes.values()) {
+    const names = new Set(node.arms.map((a) => a.name).filter(Boolean));
+    if (names.size < 2 || node.arms.length < 3) continue;
+    if (inAnyBuilding(node.x, node.z)) continue;
+    if (intersections.some(([px, pz]) => Math.hypot(px - node.x, pz - node.z) < 30)) continue;
+    const arms = [];
+    for (const arm of node.arms) {
+      if (!arms.some((a) => a.dx * arm.dx + a.dz * arm.dz > 0.92)) arms.push(arm);
+    }
+    if (arms.length < 3) continue;
+    intersections.push([node.x, node.z, arms]);
+    if (intersections.length >= 44) break;
+  }
+  INTERSECTIONS_CACHE = intersections;
+  return intersections;
+}
 const polyBoxOf = (poly) => {
   const xs = poly.map((q) => q[0]); const zs = poly.map((q) => q[1]);
   return [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)];
@@ -247,6 +307,7 @@ export const PALETTES = {
   'Student Residences': { wall: '#bc6f52', roof: '#7d736b', style: 'residence' },
   'Guest Housing': { wall: '#c9b8a4', roof: '#7d736b', style: 'residence' },
   Engineering: { wall: '#c9bba8', roof: '#454b52', style: 'glass' },
+  'Health and Services': { wall: '#b65a4a', roof: '#7d736b', style: 'brick' },
   '': { wall: '#b8a894', roof: '#7d736b', style: 'panel' },
 };
 // Per-building roof treatment as drawn on the illustrated map:
@@ -272,7 +333,7 @@ export const HEIGHT_OVERRIDES = [
   ['Athletic and Recreation Center', 16], ['Hershey Hall', 10], ['Fabiani Hall', 12],
   ['Reiners Hall', 8.5], ['Taylor Hall', 9.5], ['Ford Hall', 11],
 ];
-const PITCHED = new Set(['Academic', 'Administrative', 'Student Residences', 'Guest Housing', 'Student Life and Dining']);
+const PITCHED = new Set(['Academic', 'Administrative', 'Student Residences', 'Guest Housing', 'Student Life and Dining', 'Health and Services']);
 
 // ---------- procedural textures ----------
 // Materials pass: higher-res PBR-ish canvas surfaces. Each surface gets a
@@ -875,6 +936,19 @@ function pitchedRoof(building, height, color, baseY = 0, mode = 'hip') {
   }
   const pitch = mode === 'gable' ? 0.62 : 0.52;
   const cap = mode === 'gable' ? 6.2 : 4.6;
+  // True gable (v0.35.0): rise depends on distance to the two eaves edges
+  // parallel to the long axis only, so a ridge runs the length of the
+  // building and the short ends are vertical gable triangles. The old
+  // code used distance-to-nearest-eave for every mode, so MTI's 'gable'
+  // was still a hip. Long axis = longest footprint edge direction.
+  let gableAxis = null;
+  if (mode === 'gable') {
+    let longest = 0;
+    for (const [[ax, az], [bx, bz]] of edges) {
+      const len = Math.hypot(bx - ax, bz - az);
+      if (len > longest) { longest = len; gableAxis = [(bx - ax) / len, (bz - az) / len]; }
+    }
+  }
   // Forman Hall: verified low-pitch hipped roof.
   const lowPitch = /Forman/.test(building.name || '');
   for (let v = 0; v < pos.count; v += 1) {
@@ -887,7 +961,19 @@ function pitchedRoof(building, height, color, baseY = 0, mode = 'hip') {
       t = Math.max(0, Math.min(1, t));
       dMin = Math.min(dMin, Math.hypot(x - (ax + t * dx), z - (az + t * dz)));
     }
-    const rise = lowPitch ? Math.min(dMin * 0.3, 2.6) : Math.min(dMin * pitch, cap);
+    let rise;
+    if (gableAxis) {
+      // Distance to the nearer long eave: project onto the axis normal
+      // and measure against the footprint's extent on that normal.
+      const [gx, gz] = gableAxis;
+      const nx = -gz; const nz = gx;
+      const proj = building.poly.map(([px, pz]) => px * nx + pz * nz);
+      const pHere = x * nx + z * nz;
+      const dEave = Math.min(pHere - Math.min(...proj), Math.max(...proj) - pHere);
+      rise = Math.min(Math.max(0, dEave) * pitch, cap);
+    } else {
+      rise = lowPitch ? Math.min(dMin * 0.3, 2.6) : Math.min(dMin * pitch, cap);
+    }
     pos.setY(v, baseY + height + rise);
   }
   geo.computeVertexNormals();
@@ -951,43 +1037,100 @@ function addFootprintBuilding(scene, building, collisions) {
     scene.add(cap);
     const [minX, maxX, minZ, maxZ] = polyBBox(building.poly);
     const cx = (minX + maxX) / 2; const cz = (minZ + maxZ) / 2;
-    if (maxX - minX > 24 && maxZ - minZ > 18) {
-      for (let i = 0; i < 3; i += 1) {
+    // No rooftop units under the ARC/Ice Arena barrels (double roof), and
+    // every unit must sit inside the footprint: bbox-fraction placement
+    // floated units outside Best Hall and an unnamed block (v0.35.0).
+    const underBarrel = /Athletic and Recreation|Thunder Ice Arena/.test(building.name || '');
+    if (!underBarrel && maxX - minX > 24 && maxZ - minZ > 18) {
+      let placedUnits = 0;
+      for (const [fx, fz] of [[0.26, 0.3], [0.5, 0.62], [0.74, 0.3], [0.38, 0.5], [0.62, 0.5], [0.5, 0.34]]) {
+        if (placedUnits >= 3) break;
+        const ux = minX + (maxX - minX) * fx;
+        const uz = minZ + (maxZ - minZ) * fz;
+        // Whole unit footprint inside the polygon, not just its centre.
+        const cornersIn = [[-1.7, -1.2], [1.7, -1.2], [-1.7, 1.2], [1.7, 1.2]]
+          .every(([dx, dz]) => pointInPoly(ux + dx, uz + dz, building.poly));
+        if (!cornersIn) continue;
         const unit = new THREE.Mesh(
           new THREE.BoxGeometry(3.4, 1.5, 2.4), mat('#8b9494', { metalness: 0.3, roughness: 0.6 }),
         );
-        unit.position.set(cx + (i - 1) * (maxX - minX) * 0.24, baseY + height + 0.8, cz + (i % 2 ? 1 : -1) * (maxZ - minZ) * 0.2);
+        unit.position.set(ux, baseY + height + 0.8, uz);
         unit.userData.noDrape = true;
         tag(unit, 'roofUnit');
         unit.castShadow = true;
         scene.add(unit);
+        placedUnits += 1;
       }
     }
   }
   collisions.push({ poly: building.poly, name: building.name });
 }
 
-// Entrance on the footprint edge nearest the official place point: glass double
-// door, canopy, steps and a small name plaque.
-function addEntrance(scene, place) {
-  let best = null;
+// Entrance placement (v0.35.0 road-aware): every footprint edge >= 7.5 m
+// is scored, not just the edge nearest the official point. Hard reject:
+// approach point inside another building (Bock/SDI party wall). Score:
+// distance to official point, approach road/path proximity (footway at
+// the door is good, carriageway at the door is bad, no road within ~25 m
+// is bad), parking-asphalt approach, and hand pins for the sports halls
+// whose nearest edge faces away from campus (MTI/James/ARC/Hershey/Ice).
+const ENTRANCE_PINS = [
+  ['MTI Center', 1, 0], // east, toward campus/Lot 21
+  ['James University Center', 0, 1], // south pergola/forecourt
+  ['Athletic and Recreation Center', 1, 0], // east, toward Lot 23/25
+  ['Hershey Hall', 1, 0], // east, toward parking/service
+  ['Thunder Ice Arena', 1, 0], // east, toward Saginaw Street
+  ['Bock Center', 0, 1], // south row, off the SDI party wall
+  ['Steel Dynamics Inc. Center', 0, 1], // south row, off the Bock party wall
+  ['Quest Hall', 0, 1], // south, toward West Maumee Street
+];
+function entranceCandidates(place, onlyBuilding = null) {
+  const candidates = [];
   for (const b of BUILDINGS) {
+    if (onlyBuilding && b !== onlyBuilding) continue;
     // Exact footprint name only (plus the slash-short form): the old
     // 12-char substring test matched University Center Apartments for the
     // James University Center entrance.
     if (!b.name || !(b.name === place.name
       || place.name.startsWith(`${b.name.split('/')[0].trim()}/`)
       || b.name.startsWith(`${place.name.split('/')[0].trim()}/`))) continue;
+    const bcx = b.poly.reduce((n, q) => n + q[0], 0) / b.poly.length;
+    const bcz = b.poly.reduce((n, q) => n + q[1], 0) / b.poly.length;
     for (let i = 0, j = b.poly.length - 1; i < b.poly.length; j = i, i += 1) {
       const [ax, az] = b.poly[j]; const [bx, bz] = b.poly[i];
       const mx = (ax + bx) / 2; const mz = (az + bz) / 2;
       const len = Math.hypot(bx - ax, bz - az);
-      if (len < 9) continue;
-      const d = Math.hypot(mx - place.x, mz - place.z);
-      if (!best || d < best.d) best = { d, mx, mz, ax, az, bx, bz, len };
+      if (len < 7.5) continue;
+      let nx = (bz - az) / len; let nz = -(bx - ax) / len;
+      if (pointInPoly(mx + nx * 2, mz + nz * 2, b.poly)) { nx = -nx; nz = -nz; }
+      const outX = mx + nx * 4; const outZ = mz + nz * 4;
+      // Never into a neighbouring building (party walls, split blocks).
+      if (BUILDINGS.some((o) => o !== b && pointInPoly(outX, outZ, o.poly))) continue;
+      if (pointInPoly(mx + nx * 2, mz + nz * 2, b.poly)) continue;
+      const dPlace = Math.hypot(mx - place.x, mz - place.z);
+      const near = nearestRoad(outX, outZ);
+      let score = dPlace * 0.55;
+      if (near.d < 0) score += near.cls === 'footway' ? 2 : 26 + Math.abs(near.d) * 7;
+      else if (near.d > 8) score += Math.min(42, (near.d - 8) * 1.25);
+      if (inLandKind(outX, outZ, 'parking')) score += 5;
+      if (inLandKind(outX, outZ, 'water') || inLandKind(outX, outZ, 'pitch')
+        || inLandKind(outX, outZ, 'stadium')) score += 14;
+      score -= Math.min(4, len * 0.05); // prefer a real facade over a notch
+      const pin = ENTRANCE_PINS.find(([name]) => place.name.includes(name));
+      if (pin && nx * pin[1] + nz * pin[2] > 0.8) score -= 20;
+      candidates.push({
+        score, mx, mz, ax, az, bx, bz, len, nx, nz, building: b,
+        dPlace, roadD: near.d, roadCls: near.cls, bcx, bcz,
+      });
     }
   }
-  if (!best) return;
+  return candidates.sort((a, b) => a.score - b.score);
+}
+function addEntrance(scene, place, onlyBuilding = null, secondary = false) {
+  const best = entranceCandidates(place, onlyBuilding)[0];
+  if (!best) return null;
+  if (secondary && ENTRANCES.some((e) => Math.hypot(e.x - best.mx, e.z - best.mz) < 12)) {
+    return null; // split blocks sharing an edge must not double the door
+  }
   const angle = Math.atan2(best.bx - best.ax, best.bz - best.az);
   const group = new THREE.Group();
   const door = new THREE.Mesh(new THREE.BoxGeometry(3.6, 3.4, 0.24),
@@ -1011,24 +1154,50 @@ function addEntrance(scene, place) {
     step.position.set(0, 0.16 + i * 0.3, 2.6 - i * 0.72);
     group.add(step);
   }
-  // Face outward, away from the building centroid side of the edge.
   group.position.set(best.mx, 0, best.mz);
-  tag(group, 'entrance');
-  group.rotation.y = angle + Math.PI / 2;
-  const outward = new THREE.Vector3(0, 0, 1).applyEuler(group.rotation);
-  if (pointInPoly(best.mx + outward.x * 3, best.mz + outward.z * 3,
-    BUILDINGS.find((b) => b.poly.some(([x, z]) => x === best.ax && z === best.az))?.poly || [])) {
-    group.rotation.y += Math.PI;
-  }
-  const out = new THREE.Vector3(0, 0, 1).applyEuler(group.rotation);
+  tag(group, secondary ? 'entranceSecondary' : 'entrance');
+  // Local +Z is the outward normal by construction.
+  group.rotation.y = Math.atan2(best.nx, best.nz);
+  const out = { x: best.nx, z: best.nz };
   group.position.y = Math.min(
     heightAt(best.mx, best.mz),
     heightAt(best.mx + out.x * 3.2, best.mz + out.z * 3.2),
   ) - 0.05;
   group.userData.noDrape = true;
   scene.add(group);
-  ENTRANCES.push({ x: best.mx, z: best.mz, outX: out.x, outZ: out.z, baseY: group.position.y });
-  if (PLACEMENT) PLACEMENT.entrances.push(place.name);
+  const record = {
+    x: best.mx, z: best.mz, outX: out.x, outZ: out.z,
+    baseY: group.position.y, name: place.name, secondary,
+    roadD: best.roadD, roadCls: best.roadCls, dPlace: best.dPlace,
+  };
+  ENTRANCES.push(record);
+  if (PLACEMENT) {
+    PLACEMENT.entrances.push(place.name);
+    PLACEMENT.entranceDetails.push({
+      name: place.name, x: +best.mx.toFixed(1), z: +best.mz.toFixed(1),
+      outX: +out.x.toFixed(2), outZ: +out.z.toFixed(2), secondary,
+      roadD: +best.roadD.toFixed(2), roadCls: best.roadCls,
+      dPlace: +best.dPlace.toFixed(1),
+    });
+  }
+  return record;
+}
+// Secondary entrances for large extra blocks of a named complex (the
+// extra Ingledue/Trine Villas/Widmann/Fawick blocks were doorless).
+// Conservative: block >= 500 m2, centroid > 30 m from the primary door,
+// at most 2 per place, same road-aware scoring and hard rejects.
+function addSecondaryEntrances(scene, place, primary) {
+  if (!primary) return;
+  let added = 0;
+  for (const b of BUILDINGS) {
+    if (added >= 2) break;
+    if (b.name !== place.name || polyArea(b.poly) < 500) continue;
+    const bcx = b.poly.reduce((n, q) => n + q[0], 0) / b.poly.length;
+    const bcz = b.poly.reduce((n, q) => n + q[1], 0) / b.poly.length;
+    if (Math.hypot(bcx - primary.x, bcz - primary.z) < 30) continue;
+    if (ENTRANCES.some((e) => Math.hypot(e.x - bcx, e.z - bcz) < 18)) continue;
+    if (addEntrance(scene, place, b, true)) added += 1;
+  }
 }
 
 // ---------- roads ----------
@@ -1069,13 +1238,31 @@ function ribbonGeometry(rawPoints, width, offset = 0) {
 function addRoads(scene) {
   const asphalt = asphaltMat();
   const concrete = concreteMat();
-  // Sidewalks both sides of major streets (OSM footways alone left Maumee,
-  // College, Oakwood and Park Ave with none).
-  const SIDEWALK_STREETS = new Set(['West Maumee Street', 'College Street', 'Oakwood Street',
-    'Park Avenue', 'University Avenue', 'Thunder Drive', 'McKinley Street']);
+  // Sidewalks (v0.35.0 hierarchy, not a 7-name list): both sides of the
+  // primary/tertiary avenues and the campus-core residential streets.
+  // University Avenue gets only the OUTER sidewalk of each carriageway -
+  // the old both-sides rule put two ribbons inside its ~3 m median.
+  const SIDEWALK_STREETS = new Set(['West Maumee Street', 'College Street',
+    'Oakwood Street', 'Park Avenue', 'University Avenue', 'Thunder Drive',
+    'McKinley Street', 'Summit Street', 'Moss Street', 'Saginaw Street',
+    'Elliot Drive', 'West Gale Street', 'West Prospect Street',
+    'South Darling Street', 'South Superior Street', 'South Kinney Street',
+    'Woodard Street', 'West Pleasant Street']);
   for (const road of CAMPUS_ROADS) {
     if (!SIDEWALK_STREETS.has(road.name) || road.subtype === 'rail') continue;
-    for (const side of [-1, 1]) {
+    let sides = [-1, 1];
+    if (road.name === 'University Avenue') {
+      const mid = road.points[Math.floor(road.points.length / 2)];
+      const [ax, az] = road.points[0];
+      const [bx, bz] = road.points[road.points.length - 1];
+      const angle = Math.atan2(bx - ax, bz - az);
+      // Keep the side whose offset point is farther from the median line.
+      const off = (side) => Math.abs(
+        (mid[0] + Math.cos(angle) * side * (road.width / 2 + 1.15)) - 385.8,
+      );
+      sides = [off(1) > off(-1) ? 1 : -1];
+    }
+    for (const side of sides) {
       const walk = new THREE.Mesh(
         ribbonGeometry(road.points, 2.0, side * (road.width / 2 + 1.15)), concrete);
       walk.position.y = 0.05;
@@ -1085,67 +1272,19 @@ function addRoads(scene) {
       scene.add(walk);
     }
   }
-  const edgeMat = mat('#e8e6da', { side: THREE.DoubleSide });
-  const dashTransforms = [];
-  for (const road of CAMPUS_ROADS) {
-    if (road.subtype === 'rail') continue;
-    const isPath = road.cls === 'footway';
-    const mesh = new THREE.Mesh(ribbonGeometry(road.points, road.width), isPath ? concrete : asphalt);
-    mesh.position.y = isPath ? 0.055 : 0.04;
-    mesh.userData.noDrape = true;
-    tag(mesh, isPath ? 'path' : 'road');
-    mesh.receiveShadow = true;
-    scene.add(mesh);
-    if (!isPath && road.width >= 8) {
-      const divided = road.name === 'University Avenue';
-      for (const side of [-1, 1]) {
-        const edge = new THREE.Mesh(
-          ribbonGeometry(road.points, 0.28, side * (road.width / 2 - 0.55)), edgeMat,
-        );
-        edge.position.y = 0.065;
-        edge.userData.noDrape = true;
-        tag(edge, 'roadEdgeLine');
-        scene.add(edge);
-      }
-      // Centre dashes every 12 m (not on one-way divided carriageways).
-      let carry = 0;
-      if (!divided) {
-      for (let i = 1; i < road.points.length; i += 1) {
-        const [ax, az] = road.points[i - 1]; const [bx, bz] = road.points[i];
-        const segLen = Math.hypot(bx - ax, bz - az);
-        for (let d = 6 - carry; d < segLen; d += 12) {
-          const t = d / segLen;
-          dashTransforms.push([ax + (bx - ax) * t, az + (bz - az) * t, Math.atan2(bx - ax, bz - az)]);
-        }
-        carry = (carry + segLen) % 12;
-      }
-      }
-    }
-  }
-  const dashGeo = new THREE.PlaneGeometry(0.32, 3.2);
-  dashGeo.rotateX(-Math.PI / 2);
-  const dashes = new THREE.InstancedMesh(dashGeo, mat('#f0eee2', { side: THREE.DoubleSide }), dashTransforms.length);
-  const m4 = new THREE.Matrix4(); const q = new THREE.Quaternion();
-  const e = new THREE.Euler(); const v = new THREE.Vector3(); const one = new THREE.Vector3(1, 1, 1);
-  dashTransforms.forEach(([x, z, angle], i) => {
-    v.set(x, 0.07, z);
-    m4.compose(v, slopeQuaternion(x, z, angle), one); dashes.setMatrixAt(i, m4);
-  });
-  tag(dashes, 'roadDashes');
-  scene.add(dashes);
-
   // Zebra crosswalks where footways cross real streets. OSM footways
   // usually terminate at the kerb instead of crossing the centreline, so
   // interior segment crossings alone found exactly one zebra campus-wide;
   // kerb endpoints near a street (approaching it roughly perpendicular)
-  // count too, projected onto the street centreline.
+  // count too, projected onto the street centreline. Computed BEFORE the
+  // centre dashes so dashes can be masked at zebras/junctions (v0.35.0).
   const crossings = [];
   const streets = CAMPUS_ROADS.filter(
     (r) => ['primary', 'residential', 'tertiary', 'unclassified'].includes(r.cls),
   );
-  const addCrossing = (x, z, angle, width) => {
+  const addCrossing = (x, z, angle, width, streetName = null) => {
     if (!crossings.some(([px, pz]) => Math.hypot(px - x, pz - z) < 16)) {
-      crossings.push([x, z, angle, width]);
+      crossings.push([x, z, angle, width, streetName]);
     }
   };
   for (const path of CAMPUS_ROADS.filter((r) => r.cls === 'footway')) {
@@ -1160,7 +1299,7 @@ function addRoads(scene) {
           const u = ((cx - ax) * (bz - az) - (cz - az) * (bx - ax)) / den;
           if (t > 0 && t < 1 && u > 0 && u < 1) {
             addCrossing(ax + t * (bx - ax), az + t * (bz - az),
-              Math.atan2(dx - cx, dz - cz), street.width);
+              Math.atan2(dx - cx, dz - cz), street.width, street.name);
           }
         }
       }
@@ -1185,14 +1324,102 @@ function addRoads(scene) {
           const d = Math.hypot(ex - px, ez - pz);
           const dot = Math.abs((fdx / fl) * (sx / sl) + (fdz / fl) * (sz / sl));
           if (d < street.width / 2 + 6 && dot < 0.75 && (!best || d < best.d)) {
-            best = { d, px, pz, angle: Math.atan2(sx, sz), width: street.width };
+            best = { d, px, pz, angle: Math.atan2(sx, sz), width: street.width, name: street.name };
           }
         }
       }
-      if (best) addCrossing(best.px, best.pz, best.angle, best.width);
+      if (best) addCrossing(best.px, best.pz, best.angle, best.width, best.name);
     }
   }
-  if (PLACEMENT) PLACEMENT.crosswalks = crossings.map(([x, z]) => [x, z]);
+  // Marked crossings of West Maumee Street (v0.35.0): the primary road
+  // had none anywhere. At the real street junctions, aligned to the
+  // Maumee centreline direction there.
+  const maumee = CAMPUS_ROADS.filter((r) => r.name === 'West Maumee Street');
+  const maumeeAngleAt = (x, z) => {
+    let best = null;
+    for (const road of maumee) {
+      for (let j = 1; j < road.points.length; j += 1) {
+        const [cx, cz] = road.points[j - 1]; const [dx, dz] = road.points[j];
+        const mx = (cx + dx) / 2; const mz = (cz + dz) / 2;
+        const d = Math.hypot(mx - x, mz - z);
+        if (!best || d < best.d) best = { d, angle: Math.atan2(dx - cx, dz - cz) };
+      }
+    }
+    return best ? best.angle : Math.PI / 2;
+  };
+  for (const [x, z] of [[378.2, -396], [-141, -428.3], [59.7, -429.6],
+    [215.5, -413.7], [474.7, -388.2], [572, -387.4], [-311.6, -426.6]]) {
+    crossings.push([x, z, maumeeAngleAt(x, z), 15, 'West Maumee Street']);
+  }
+  CROSSINGS = crossings;
+  if (PLACEMENT) {
+    PLACEMENT.crosswalks = crossings.map(([x, z, , , name]) => [x, z, name]);
+  }
+  // Junction mask for centre dashes: no dash inside a treated junction
+  // box or a zebra band.
+  const junctionMasks = computeIntersections().map(([x, z, arms]) => ({
+    x, z, r: Math.max(...arms.map((a) => a.width)) / 2 + 3.2,
+  }));
+  const dashMasked = (x, z) => junctionMasks.some(
+    (m) => Math.hypot(x - m.x, z - m.z) < m.r,
+  ) || crossings.some(([cx, cz, , width]) => Math.hypot(x - cx, z - cz) < width / 2 + 2.4);
+
+  const edgeMat = mat('#e8e6da', { side: THREE.DoubleSide });
+  const dashTransforms = [];
+  for (const road of CAMPUS_ROADS) {
+    if (road.subtype === 'rail') continue;
+    const isPath = road.cls === 'footway';
+    const mesh = new THREE.Mesh(ribbonGeometry(road.points, road.width), isPath ? concrete : asphalt);
+    mesh.position.y = isPath ? 0.055 : 0.04;
+    mesh.userData.noDrape = true;
+    tag(mesh, isPath ? 'path' : 'road');
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+    if (!isPath && road.width >= 8) {
+      const divided = road.name === 'University Avenue';
+      for (const side of [-1, 1]) {
+        const edge = new THREE.Mesh(
+          ribbonGeometry(road.points, 0.28, side * (road.width / 2 - 0.55)), edgeMat,
+        );
+        edge.position.y = 0.065;
+        edge.userData.noDrape = true;
+        tag(edge, 'roadEdgeLine');
+        scene.add(edge);
+      }
+      // Yellow centre dashes every 12 m (US centreline colour; the old
+      // white dashes read as a same-direction lane line), masked at
+      // junctions and zebras. Not on one-way divided carriageways.
+      let carry = 0;
+      if (!divided) {
+        for (let i = 1; i < road.points.length; i += 1) {
+          const [ax, az] = road.points[i - 1]; const [bx, bz] = road.points[i];
+          const segLen = Math.hypot(bx - ax, bz - az);
+          for (let d = 6 - carry; d < segLen; d += 12) {
+            const t = d / segLen;
+            const x = ax + (bx - ax) * t; const z = az + (bz - az) * t;
+            if (!dashMasked(x, z)) {
+              dashTransforms.push([x, z, Math.atan2(bx - ax, bz - az)]);
+            }
+          }
+          carry = (carry + segLen) % 12;
+        }
+      }
+    }
+  }
+  const dashGeo = new THREE.PlaneGeometry(0.32, 3.2);
+  dashGeo.rotateX(-Math.PI / 2);
+  const dashes = new THREE.InstancedMesh(dashGeo,
+    mat('#e8c33c', { side: THREE.DoubleSide }), dashTransforms.length);
+  const m4 = new THREE.Matrix4(); const q = new THREE.Quaternion();
+  const v = new THREE.Vector3(); const one = new THREE.Vector3(1, 1, 1);
+  dashTransforms.forEach(([x, z, angle], i) => {
+    v.set(x, 0.07, z);
+    m4.compose(v, slopeQuaternion(x, z, angle), one); dashes.setMatrixAt(i, m4);
+  });
+  tag(dashes, 'roadDashes');
+  scene.add(dashes);
+  if (PLACEMENT) PLACEMENT.dashes = dashTransforms.map(([x, z]) => [x, z]);
+
   const stripeGeo = new THREE.PlaneGeometry(0.85, 3.4);
   stripeGeo.rotateX(-Math.PI / 2);
   const stripeCount = crossings.reduce((n, [, , , width]) => n + Math.floor(width / 1.7), 0);
@@ -1201,7 +1428,9 @@ function addRoads(scene) {
   for (const [x, z, angle, width] of crossings) {
     const n = Math.floor(width / 1.7);
     for (let k = 0; k < n; k += 1) {
-      const off = -width / 2 + 1.2 + k * 1.7;
+      // Symmetrically centred bars (the old start offset left visibly
+      // unequal kerb gaps).
+      const off = (k - (n - 1) / 2) * 1.7;
       const sx = x + Math.cos(angle) * off; const sz = z - Math.sin(angle) * off;
       v.set(sx, 0.075, sz);
       m4.compose(v, slopeQuaternion(sx, sz, angle), one);
@@ -1209,7 +1438,6 @@ function addRoads(scene) {
       stripeIndex += 1;
     }
   }
-  CROSSINGS = crossings;
   tag(stripes, 'crosswalk');
   scene.add(stripes);
 
@@ -1291,7 +1519,7 @@ function addStreetSigns(scene) {
     group.add(pole);
     const tex = streetSignTexture(name);
     const boardMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.6, side: THREE.DoubleSide });
-    const board = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.62, 0.06),
+    const board = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.5, 0.06),
       [mat('#14532d'), mat('#14532d'), mat('#14532d'), mat('#14532d'), boardMat, boardMat]);
     board.position.y = 3.25;
     board.castShadow = true;
@@ -1358,13 +1586,27 @@ function addStreetSigns(scene) {
         if (signed) break;
       }
     }
-    // Repeat signs on long roads (one per ~300 m of the longest way).
-    const longest = ranked[0];
-    if (longest.mid.total > 420) {
-      for (const f of [0.16, 0.84]) {
-        const pt = arcPoint(longest.road, f);
-        if (pt && !placed.some(([n, x, z]) => n === name
-          && Math.hypot(x - pt.x, z - pt.z) < 150)) tryOffsetSign(name, pt);
+    // Repeat signs by TOTAL named length (v0.35.0): the old rule keyed
+    // on the longest single way, and OSM splits Maumee (1,308 m) into 17
+    // ways, so the campus frontage had no Maumee sign at all. One sign
+    // per ~300 m of street, candidates walked along every way and
+    // greedily spaced >= 220 m from existing signs of the same name.
+    const totalLen = ranked.reduce((sum, entry) => sum + entry.mid.total, 0);
+    const target = Math.max(1, Math.round(totalLen / 300));
+    if (target > 1) {
+      const candidates = [];
+      for (const entry of ranked) {
+        const steps = Math.max(2, Math.round(entry.mid.total / 140));
+        for (let k = 0; k <= steps; k += 1) {
+          const pt = arcPoint(entry.road, k / steps);
+          if (pt) candidates.push(pt);
+        }
+      }
+      for (const pt of candidates) {
+        if (placed.filter(([n]) => n === name).length >= target) break;
+        if (placed.some(([n, x, z]) => n === name
+          && Math.hypot(x - pt.x, z - pt.z) < 220)) continue;
+        tryOffsetSign(name, pt);
       }
     }
   }
@@ -1405,9 +1647,23 @@ function addLotSigns(scene) {
     }
     return best;
   };
-  for (const lot of PARKING_AREAS) {
-    const poly = CAMPUS_LAND.find((l) => l.kind === 'parking' && pointInPoly(lot.x, lot.z, l.poly));
-    if (!poly) continue;
+  // Every parking polygon gets a ground sign (v0.35.0): the 16 polygons
+  // with no official lot number get an honest generic PARKING board
+  // instead of no identity at all. Lot 23/25 share one polygon and keep
+  // their two official signs, now scored toward their own anchors so
+  // they no longer cluster at the same NW corner.
+  const lotSignTargets = [];
+  for (const land of CAMPUS_LAND.filter((l) => l.kind === 'parking')) {
+    const anchors = PARKING_AREAS.filter((lot) => pointInPoly(lot.x, lot.z, land.poly));
+    if (anchors.length) {
+      for (const lot of anchors) lotSignTargets.push({ lot, poly: land });
+    } else {
+      const cx0 = land.poly.reduce((n, q) => n + q[0], 0) / land.poly.length;
+      const cz0 = land.poly.reduce((n, q) => n + q[1], 0) / land.poly.length;
+      lotSignTargets.push({ lot: { name: 'Parking', x: cx0, z: cz0 }, poly: land });
+    }
+  }
+  for (const { lot, poly } of lotSignTargets) {
     const cx = poly.poly.reduce((n, q) => n + q[0], 0) / poly.poly.length;
     const cz = poly.poly.reduce((n, q) => n + q[1], 0) / poly.poly.length;
     let best = null;
@@ -1431,7 +1687,7 @@ function addLotSigns(scene) {
           if ((PLACEMENT ? PLACEMENT.lotSigns : []).some(
             ([, qx, qz]) => Math.hypot(qx - x, qz - z) < 2.6,
           )) continue;
-          const score = streetDistance(x, z) + Math.hypot(x - lot.x, z - lot.z) * 0.5;
+          const score = streetDistance(x, z) * 0.7 + Math.hypot(x - lot.x, z - lot.z) * 0.9;
           if (!best || score < best.score) best = { x, z, score };
         }
       }
@@ -1450,7 +1706,7 @@ function addLotSigns(scene) {
     board.castShadow = true;
     group.add(board);
     group.position.set(best.x, heightAt(best.x, best.z) - 0.05, best.z);
-    group.rotation.y = Math.atan2(lot.x - best.x, lot.z - best.z);
+    group.rotation.y = Math.atan2(best.x - lot.x, best.z - lot.z); // readable face toward the street
     group.userData.noDrape = true;
     tag(group, 'lotSign');
     scene.add(group);
@@ -1483,15 +1739,57 @@ function addLand(scene) {
       // treatment in addMapFeatures draws them, so no green slab underneath.
       if (kind === 'pitch' && bMaxX - bMinX < 20 && bMaxZ - bMinZ < 30) continue;
       const maxEdge = { golf: 16, forest: 16, fairway: 12 }[kind] || 8;
-      const geo = drapedPolygonGeometry(land.poly, land.holes, LAND_STYLE[kind][1], maxEdge);
+      let geo = drapedPolygonGeometry(land.poly, land.holes, LAND_STYLE[kind][1], maxEdge);
       let material;
       if (kind === 'parking') material = asphalt;
       else if (kind === 'water') {
-        // The long narrow NW polygon is a wetland/creek strip, not a pond:
-        // brown-green and matte; real ponds are frozen pale blue, matte.
-        // All campus ponds read blue (frozen pale blue in winter); the old
-        // >70 m size heuristic turned three real ponds olive-brown.
-        material = mat('#a9cbe4', { roughness: 0.28, metalness: 0.02, side: THREE.DoubleSide });
+        // Level frozen ponds (v0.35.0): one flat ice surface per pond at
+        // its lowest rim height, not a sheet draped over the slope (one
+        // pond's rim spans 2.46 m). Colour from LAND_STYLE (the old
+        // hard-coded hex made that constant dead). A darker shoreline
+        // ring and pale ice patches are added below.
+        const rim = terrainRange([...land.poly, land.poly[0]]);
+        const levelY = rim.min + 0.02;
+        const pos = geo.attributes.position;
+        for (let i = 0; i < pos.count; i += 1) pos.setY(i, levelY);
+        geo.computeVertexNormals();
+        material = mat(LAND_STYLE.water[0], { roughness: 0.28, metalness: 0.02, side: THREE.DoubleSide });
+        if (PLACEMENT) {
+          (PLACEMENT.ponds = PLACEMENT.ponds || []).push({
+            levelY: +levelY.toFixed(3), rimRange: +(rim.max - rim.min).toFixed(2),
+          });
+        }
+        // Shoreline ring: the same polygon scaled out 1.5% about its
+        // centroid, draped, in dark wet-earth green under the ice edge.
+        const pcx = land.poly.reduce((n, q) => n + q[0], 0) / land.poly.length;
+        const pcz = land.poly.reduce((n, q) => n + q[1], 0) / land.poly.length;
+        const ringPoly = land.poly.map(([x, z]) => [
+          pcx + (x - pcx) * 1.03 + Math.sign(x - pcx) * 0.8,
+          pcz + (z - pcz) * 1.03 + Math.sign(z - pcz) * 0.8,
+        ]);
+        const ring = new THREE.Mesh(
+          drapedPolygonGeometry(ringPoly, [], 0.012, 10),
+          mat('#5d6e52', { roughness: 1, side: THREE.DoubleSide }),
+        );
+        ring.userData.noDrape = true;
+        tag(ring, 'pondShoreline');
+        ring.receiveShadow = true;
+        scene.add(ring);
+        // Ice/snow patches on the level surface.
+        for (let k = 0; k < 4; k += 1) {
+          const px = pcx + (hash01(pcx, k, 7) - 0.5) * (bMaxX - bMinX) * 0.55;
+          const pz = pcz + (hash01(pcz, k, 11) - 0.5) * (bMaxZ - bMinZ) * 0.55;
+          if (!pointInPoly(px, pz, land.poly)) continue;
+          const patch = new THREE.Mesh(
+            new THREE.CircleGeometry(2.2 + hash01(px, pz) * 3.4, 14),
+            mat(k % 2 ? '#d7e8f2' : '#eef4f2', { roughness: 0.6, side: THREE.DoubleSide }),
+          );
+          patch.rotation.x = -Math.PI / 2;
+          patch.position.set(px, levelY + 0.015, pz);
+          patch.userData.noDrape = true;
+          tag(patch, 'pondIcePatch');
+          scene.add(patch);
+        }
       } else if (kind === 'bunker') material = mat('#e8d9b0', { roughness: 1, side: THREE.DoubleSide });
       else {
         if (!grassMats.has(kind)) grassMats.set(kind, grassMat(LAND_STYLE[kind][0]));
@@ -1558,27 +1856,50 @@ function addPitchMarkings(scene, poly) {
   scene.add(circle);
   const boxW = Math.min(40.32, halfW * 2 - 7);
   for (const side of [-1, 1]) {
-    const gx = side * halfL; const bx = gx - side * 11;
+    // Regulation penalty box: 16.5 m deep, spot at 11 m (was 11 / 7.5).
+    const gx = side * halfL; const bx = gx - side * 16.5;
     line(bx, -boxW / 2, bx, boxW / 2);
     line(bx, -boxW / 2, gx, -boxW / 2);
     line(bx, boxW / 2, gx, boxW / 2);
-    const [spotX, spotZ] = at(gx - side * 7.5, 0);
+    // Six-yard box 5.5 m deep, 18.32 m wide.
+    const sx6 = gx - side * 5.5;
+    line(sx6, -9.16, sx6, 9.16);
+    line(sx6, -9.16, gx, -9.16);
+    line(sx6, 9.16, gx, 9.16);
+    const [spotX, spotZ] = at(gx - side * 11, 0);
     dGroundBox(scene, 'pitchDetailLines', spotX, spotZ, 0.55, 0.05, 0.55, 0, '#eef0e2', 'paint', 0.07);
   }
   dGroundBox(scene, 'pitchDetailLines', cx, cz, 0.55, 0.05, 0.55, 0, '#eef0e2', 'paint', 0.07);
   const goalMat = mat('#f2f3ee');
+  const netMat = mat('#e8ecea', { transparent: true, opacity: 0.32, side: THREE.DoubleSide, roughness: 0.9 });
   for (const side of [-1, 1]) {
     const goal = new THREE.Group();
-    for (const x of [-3.6, 3.6]) {
+    for (const x of [-3.66, 3.66]) { // 7.32 m regulation width
       const post = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 3.1, 7), goalMat);
       post.position.set(x, 0.85, 0);
       goal.add(post);
+      // Back stanchion + side net.
+      const stanchion = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 2.9, 6), goalMat);
+      stanchion.position.set(x, 1.15, -side * 1.15);
+      stanchion.rotation.x = -side * 0.42;
+      goal.add(stanchion);
+      const sideNet = new THREE.Mesh(new THREE.PlaneGeometry(2.3, 2.44), netMat);
+      sideNet.position.set(x, 1.22, -side * 1.15);
+      sideNet.rotation.y = Math.PI / 2;
+      goal.add(sideNet);
     }
-    const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 7.4, 7), goalMat);
+    const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 7.5, 7), goalMat);
     bar.rotation.z = Math.PI / 2;
-    bar.position.y = 2.4;
+    bar.position.y = 2.44;
     goal.add(bar);
-    const [gx, gz] = at(side * (halfL - 1), 0);
+    const backNet = new THREE.Mesh(new THREE.PlaneGeometry(7.32, 2.44), netMat);
+    backNet.position.set(0, 1.22, -side * 2.3); // outward, behind the goal line
+    goal.add(backNet);
+    const topNet = new THREE.Mesh(new THREE.PlaneGeometry(7.32, 2.3), netMat);
+    topNet.rotation.x = Math.PI / 2;
+    topNet.position.set(0, 2.44, -side * 1.15);
+    goal.add(topNet);
+    const [gx, gz] = at(side * halfL, 0); // posts on the goal line
     goal.position.set(gx, heightAt(gx, gz) - 0.05, gz);
     goal.rotation.y = Math.atan2(-vz, vx); // local X across the field
     goal.userData.noDrape = true;
@@ -1852,60 +2173,249 @@ function specialVehicleParts(type) {
   return parts;
 }
 
-// Parking stall spots validated so the whole car (centre + corners, with
-// jitter margin) sits inside a parking polygon, never on grass, a public
-// road/path, or inside a building. Service drive-aisles inside lots are
-// allowed (they are part of the lot surface).
-let ALL_PARKING_SPOTS = null;
-// Lot orientation from polygon principal axis (PCA of vertices), so stalls
-// align with the lot itself, not the world axes. Rows are double-loaded:
-// 5.0 m stall depth + 6.0 m driving aisle + 5.0 m stall = 16 m module,
-// stalls 2.7 m wide perpendicular to the aisle, nose toward the aisle.
-function lotAxis(poly) {
-  const cx = poly.reduce((n, p) => n + p[0], 0) / poly.length;
-  const cz = poly.reduce((n, p) => n + p[1], 0) / poly.length;
-  let sxx = 0; let szz = 0; let sxz = 0;
-  for (const [x, z] of poly) { const dx = x - cx; const dz = z - cz; sxx += dx * dx; szz += dz * dz; sxz += dx * dz; }
-  const theta = 0.5 * Math.atan2(2 * sxz, sxx - szz);
-  // Axis unit vectors: u along lot, v across lot.
-  return { cx, cz, ux: Math.cos(theta), uz: Math.sin(theta), vx: -Math.sin(theta), vz: Math.cos(theta) };
-}
-function parkingSpots(rand, keepProbability = 0.45) {
-  if (!rand && keepProbability === 1 && ALL_PARKING_SPOTS) return ALL_PARKING_SPOTS;
-  const spots = [];
-  const publicRoad = (seg) => seg.subtype !== 'rail' && seg.cls !== 'service';
-  for (const land of CAMPUS_LAND.filter((l) => l.kind === 'parking')) {
-    const { cx, cz, ux, uz, vx, vz } = lotAxis(land.poly);
-    const us = land.poly.map(([x, z]) => (x - cx) * ux + (z - cz) * uz);
-    const vs = land.poly.map(([x, z]) => (x - cx) * vx + (z - cz) * vz);
-    const uMin = Math.min(...us); const uMax = Math.max(...us);
-    const vMin = Math.min(...vs); const vMax = Math.max(...vs);
-    if (uMax - uMin < 12 || vMax - vMin < 11) continue; // too small: leave empty
-    // Row centre lines across the lot: first row head at vMin+0.6,
-    // then 16 m double-loaded modules.
-    const rows = [];
-    for (let head = vMin + 0.6; head + 5 <= vMax - 0.4; head += 16) {
-      rows.push({ centre: head + 2.5, nose: 1 }); // nose toward +v aisle
-      if (head + 16 <= vMax - 0.4) rows.push({ centre: head + 13.5, nose: -1 });
-    }
-    for (const row of rows) {
-      // Car heading: forward = nose direction across lot.
-      const fx = vx * row.nose; const fz = vz * row.nose;
-      const heading = Math.atan2(fx, fz);
-      for (let u = uMin + 2.2; u <= uMax - 2.2; u += 2.7) {
-        const x = cx + ux * u + vx * row.centre;
-        const z = cz + uz * u + vz * row.centre;
-        if (rand && rand() >= keepProbability) continue;
-        const corners = [[2.45, 1.25], [2.45, -1.25], [-2.45, 1.25], [-2.45, -1.25]]
-          .map(([a, b]) => [x + fx * a + ux * b, z + fz * a + uz * b]);
-        const ok = [[x, z], ...corners].every(([px, pz]) => pointInPoly(px, pz, land.poly)
-          && !inAnyBuilding(px, pz) && roadEdgeDistance(px, pz, publicRoad) >= 0);
-        if (ok) spots.push([x, z, heading]);
+// Parking stalls (v0.35.0 aisle-derived layout): stalls flank the real
+// service-drive aisles in the data, nose toward the aisle, instead of a
+// PCA grid that painted 40% of stalls (and 555 cars) on the driving
+// aisles. Every stall centre + corners validate inside the polygon, off
+// public roads/footways/buildings, and off service ribbons. Polygons
+// with no/few aisles (Lot 19, Lot 7, one unnamed) get a supplementary
+// grid whose axis is searched (longest edge / PCA / edge directions /
+// cardinal, row phase searched) instead of trusting vertex PCA, which
+// was 81 degrees wrong on Lot 19 and 42 degrees on Lot 11 / Lot 23+25.
+let PARKING_LAYOUT = null;
+function parkingLayout() {
+  if (PARKING_LAYOUT) return PARKING_LAYOUT;
+  const spots = []; // [x, z, heading, polyIdx]
+  const perPoly = [];
+  const buildingPoints = CAMPUS_LOCATIONS.filter((l) => l.kind === 'building');
+  CAMPUS_LAND.filter((l) => l.kind === 'parking').forEach((land, polyIdx) => {
+    const poly = land.poly;
+    const [mnx, mxx, mnz, mxz] = polyBBox(poly);
+    const segs = ROAD_SEGMENTS.filter((seg) => seg.subtype !== 'rail'
+      && seg.maxX > mnx - 16 && seg.minX < mxx + 16
+      && seg.maxZ > mnz - 16 && seg.minZ < mxz + 16);
+    const blds = BUILDING_BOXES.filter(({ box }) => box[1] > mnx - 6
+      && box[0] < mxx + 6 && box[3] > mnz - 6 && box[2] < mxz + 6);
+    const validStall = (x, z, fx, fz, ux, uz) => {
+      const pts = [[x, z], ...[[2.45, 1.25], [2.45, -1.25], [-2.45, 1.25], [-2.45, -1.25]]
+        .map(([a, b]) => [x + fx * a + ux * b, z + fz * a + uz * b])];
+      for (const [px, pz] of pts) {
+        if (!pointInPoly(px, pz, poly)) return false;
+        if (blds.some(({ poly: bp, box }) => px >= box[0] && px <= box[1]
+          && pz >= box[2] && pz <= box[3] && pointInPoly(px, pz, bp))) return false;
+        for (const seg of segs) {
+          const m = seg.half + 1;
+          if (px < seg.minX - m || px > seg.maxX + m
+            || pz < seg.minZ - m || pz > seg.maxZ + m) continue;
+          const dx = seg.bx - seg.ax; const dz = seg.bz - seg.az;
+          let t = ((px - seg.ax) * dx + (pz - seg.az) * dz) / ((dx * dx + dz * dz) || 1);
+          t = Math.max(0, Math.min(1, t));
+          const d = Math.hypot(px - (seg.ax + t * dx), pz - (seg.az + t * dz)) - seg.half;
+          if (seg.cls === 'service' ? d < -0.05 : d < 0) return false;
+        }
+      }
+      return true;
+    };
+    // Aisle-flank stalls.
+    const aisle = [];
+    for (const seg of segs) {
+      if (seg.cls !== 'service') continue;
+      const dx = seg.bx - seg.ax; const dz = seg.bz - seg.az;
+      const len = Math.hypot(dx, dz);
+      if (len < 3) continue;
+      const ux = dx / len; const uz = dz / len;
+      const vx = -uz; const vz = ux;
+      for (const side of [-1, 1]) {
+        const fx = -vx * side; const fz = -vz * side; // nose to aisle
+        const heading = Math.atan2(fx, fz);
+        for (let d = 1.6; d <= len - 1.6; d += 2.7) {
+          const x = seg.ax + ux * d + vx * side * (seg.half + 2.55);
+          const z = seg.az + uz * d + vz * side * (seg.half + 2.55);
+          if (pointInPoly(x, z, poly) && validStall(x, z, fx, fz, ux, uz)) {
+            aisle.push([x, z, heading]);
+          }
+        }
       }
     }
+    const kept = [];
+    for (const sp of aisle) {
+      if (!kept.some((k) => Math.hypot(k[0] - sp[0], k[1] - sp[1]) < 2.3)) kept.push(sp);
+    }
+    // Supplementary grid only where aisles leave the polygon sparse.
+    const area = polyArea(poly);
+    let supplement = [];
+    let supplementAxisDeg = null;
+    if (kept.length < area / 55) {
+      const cx = poly.reduce((n, q) => n + q[0], 0) / poly.length;
+      const cz = poly.reduce((n, q) => n + q[1], 0) / poly.length;
+      let sxx = 0; let szz = 0; let sxz = 0;
+      for (const [x, z] of poly) { sxx += (x - cx) ** 2; szz += (z - cz) ** 2; sxz += (x - cx) * (z - cz); }
+      const pca = 0.5 * Math.atan2(2 * sxz, sxx - szz);
+      const edgeList = [];
+      for (let i = 0; i < poly.length; i += 1) {
+        const a = poly[i]; const b = poly[(i + 1) % poly.length];
+        edgeList.push({
+          len: Math.hypot(b[0] - a[0], b[1] - a[1]),
+          ang: Math.atan2(b[1] - a[1], b[0] - a[0]),
+        });
+      }
+      edgeList.sort((a, b) => b.len - a.len);
+      const candidates = [];
+      const addCandidate = (ang) => {
+        const a = ((ang % Math.PI) + Math.PI) % Math.PI;
+        if (!candidates.some((c) => Math.min(Math.abs(c - a), Math.PI - Math.abs(c - a)) < 0.05)) {
+          candidates.push(a);
+        }
+      };
+      addCandidate(edgeList[0].ang); addCandidate(pca);
+      for (const e of edgeList.slice(0, 4)) addCandidate(e.ang);
+      addCandidate(0); addCandidate(Math.PI / 2);
+      const gridSpots = (theta, phase, uPhase) => {
+        const ux = Math.cos(theta); const uz = Math.sin(theta);
+        const vx = -Math.sin(theta); const vz = Math.cos(theta);
+        const us = poly.map(([x, z]) => (x - cx) * ux + (z - cz) * uz);
+        const vs = poly.map(([x, z]) => (x - cx) * vx + (z - cz) * vz);
+        const uMin = Math.min(...us); const uMax = Math.max(...us);
+        const vMin = Math.min(...vs); const vMax = Math.max(...vs);
+        if (uMax - uMin < 12 || vMax - vMin < 11) return [];
+        const rows = [];
+        for (let head = vMin + 0.6 + phase; head + 5 <= vMax - 0.4; head += 16) {
+          rows.push({ centre: head + 2.5, nose: 1 });
+          if (head + 16 <= vMax - 0.4) rows.push({ centre: head + 13.5, nose: -1 });
+        }
+        const out = [];
+        for (const row of rows) {
+          const fx = vx * row.nose; const fz = vz * row.nose;
+          const heading = Math.atan2(fx, fz);
+          for (let u = uMin + 2.2 + uPhase; u <= uMax - 2.2; u += 2.7) {
+            const x = cx + ux * u + vx * row.centre;
+            const z = cz + uz * u + vz * row.centre;
+            if (validStall(x, z, fx, fz, ux, uz)) out.push([x, z, heading]);
+          }
+        }
+        return out;
+      };
+      let best = [];
+      for (const theta of candidates) {
+        for (let phase = -14; phase <= 0; phase += 2) {
+          for (const uPhase of [0, 1.35]) {
+            const extra = gridSpots(theta, phase, uPhase)
+              .filter((sp) => !kept.some((k) => Math.hypot(k[0] - sp[0], k[1] - sp[1]) < 2.3));
+            if (extra.length > best.length) {
+              best = extra;
+              supplementAxisDeg = +(theta * 180 / Math.PI).toFixed(1);
+            }
+          }
+        }
+      }
+      supplement = best.slice(0, Math.max(0, Math.floor(area / 22) - kept.length));
+    }
+    const polySpots = [...kept, ...supplement];
+    for (const [x, z, heading] of polySpots) spots.push([x, z, heading, polyIdx]);
+    const anchors = PARKING_AREAS.filter((lot) => pointInPoly(lot.x, lot.z, poly));
+    perPoly.push({
+      idx: polyIdx,
+      anchor: anchors.map((a) => a.name).join('+') || 'UNNAMED',
+      area: Math.round(area),
+      aisleStalls: kept.length,
+      supplementStalls: supplement.length,
+      supplementAxisDeg,
+      stalls: polySpots.length,
+      accessible: 0,
+    });
+  });
+  // Accessible stalls per polygon (ADA-style scoping, capped): chosen
+  // nearest to building points, spread along the lot, every 6th van.
+  // The neighbouring stall becomes the hatched access aisle and both are
+  // reserved from fleet/hero parking. Sign position is guaranteed by
+  // falling back to the stall head itself.
+  const adaCount = (n) => (n < 8 ? 0 : n <= 25 ? 1 : n <= 50 ? 2 : n <= 75 ? 3
+    : n <= 100 ? 4 : n <= 150 ? 5 : n <= 200 ? 6 : n <= 300 ? 7 : 8);
+  const accessible = [];
+  const reservedKeys = new Set();
+  const keyOf = (x, z) => `${x.toFixed(2)},${z.toFixed(2)}`;
+  for (const info of perPoly) {
+    const polySpots = spots.filter((sp) => sp[3] === info.idx);
+    const want = adaCount(polySpots.length);
+    if (!want) continue;
+    const ranked = [...polySpots].sort((a, b) => {
+      const da = Math.min(...buildingPoints.map((bp) => Math.hypot(a[0] - bp.x, a[1] - bp.z)));
+      const db = Math.min(...buildingPoints.map((bp) => Math.hypot(b[0] - bp.x, b[1] - bp.z)));
+      return da - db;
+    });
+    const picked = [];
+    for (const minSep of [16, 8, 0]) {
+      for (const sp of ranked) {
+        if (picked.length >= want) break;
+        if (picked.some((k) => Math.hypot(k[0] - sp[0], k[1] - sp[1]) < Math.max(minSep, 3))) continue;
+        if (reservedKeys.has(keyOf(sp[0], sp[1]))) continue;
+        picked.push(sp);
+      }
+      if (picked.length >= want) break;
+    }
+    picked.forEach(([x, z, heading], i) => {
+      const fx = Math.sin(heading); const fz = Math.cos(heading);
+      const rx = Math.cos(heading); const rz = -Math.sin(heading);
+      // Neighbouring stall as access aisle where one exists.
+      let aisleStall = null;
+      for (const sp of polySpots) {
+        const dx = sp[0] - x; const dz = sp[1] - z;
+        const lateral = dx * rx + dz * rz;
+        const forward = dx * fx + dz * fz;
+        if (Math.abs(lateral) > 2.0 && Math.abs(lateral) < 3.4 && Math.abs(forward) < 1.2
+          && !reservedKeys.has(keyOf(sp[0], sp[1]))) {
+          aisleStall = { x: sp[0], z: sp[1], heading: sp[2] };
+          break;
+        }
+      }
+      let aisleSide = aisleStall
+        ? Math.sign((aisleStall.x - x) * rx + (aisleStall.z - z) * rz) : 1;
+      if (!aisleStall) {
+        const land = CAMPUS_LAND.filter((l) => l.kind === 'parking')[info.idx];
+        if (!pointInPoly(x + rx * 2.1, z + rz * 2.1, land.poly)) aisleSide = -1;
+      }
+      // Guaranteed sign: head corners first, stall head as fallback.
+      let sign = null;
+      for (const lateral of [1.2, -1.2, 0]) {
+        const sx = x - fx * 2.45 + rx * lateral;
+        const sz = z - fz * 2.45 + rz * lateral;
+        if (!inAnyBuilding(sx, sz) && roadEdgeDistance(sx, sz) > -0.1) {
+          sign = { x: sx, z: sz };
+          break;
+        }
+      }
+      if (!sign) sign = { x: x - fx * 2.45, z: z - fz * 2.45 };
+      const entry = {
+        x, z, heading, van: i % 6 === 5, polyIdx: info.idx,
+        anchor: info.anchor, aisleStall, aisleSide, sign,
+      };
+      accessible.push(entry);
+      reservedKeys.add(keyOf(x, z));
+      if (aisleStall) reservedKeys.add(keyOf(aisleStall.x, aisleStall.z));
+      info.accessible += 1;
+    });
   }
-  if (!rand && keepProbability === 1) ALL_PARKING_SPOTS = spots;
-  return spots;
+  PARKING_LAYOUT = { spots, perPoly, accessible, reservedKeys };
+  if (PLACEMENT) {
+    PLACEMENT.accessible = accessible.map((a) => ({
+      x: +a.x.toFixed(1), z: +a.z.toFixed(1), van: a.van, anchor: a.anchor,
+      hasAisle: Boolean(a.aisleStall), sign: [ +a.sign.x.toFixed(1), +a.sign.z.toFixed(1) ],
+    }));
+    PLACEMENT.parkingPolys = perPoly;
+  }
+  return PARKING_LAYOUT;
+}
+function parkingSpots(rand, keepProbability = 0.52) {
+  const layout = parkingLayout();
+  if (!rand) return layout.spots;
+  // Fleet sampling from the validated layout, accessible stalls and
+  // their access aisles always kept empty.
+  const keyOf = (x, z) => `${x.toFixed(2)},${z.toFixed(2)}`;
+  return layout.spots.filter(([x, z]) => !layout.reservedKeys.has(keyOf(x, z))
+    && rand() < keepProbability);
+}
+function accessibleStalls() {
+  return parkingLayout().accessible;
 }
 
 // Hero showcase cars snap to validated stalls (see addHeroVehicles); the
@@ -1915,9 +2425,12 @@ function parkingSpots(rand, keepProbability = 0.45) {
 function reserveHeroStalls(spots) {
   const reserved = resolveHeroSpots().flat();
   if (!reserved.length) return spots;
+  const layout = parkingLayout();
+  const keyOf = (x, z) => `${x.toFixed(2)},${z.toFixed(2)}`;
   const nearHero = (x, z) => reserved.some(([hx, hz]) => Math.hypot(x - hx, z - hz) < 1.7);
   const taken = new Set(spots.map(([x, z]) => `${x},${z}`));
-  const spare = parkingSpots(null, 1).filter(([x, z]) => !taken.has(`${x},${z}`) && !nearHero(x, z));
+  const spare = layout.spots.filter(([x, z]) => !taken.has(`${x},${z}`)
+    && !nearHero(x, z) && !layout.reservedKeys.has(keyOf(x, z)));
   const needed = spots.filter(([x, z]) => nearHero(x, z)).length;
   const usedSpare = new Set();
   let spareIndex = 0;
@@ -2017,8 +2530,10 @@ const KENNEY_WEIGHTS = [
   ['suv-luxury', 9], ['van', 8], ['truck', 9], ['delivery', 3], ['taxi', 1],
   ['police', 1],
 ];
-// Per-model detail anchors measured from the GLB bounding boxes after the
-// fleet scale (1.25, 1.15, 1.75); front is +z (wheel-front parts sit at +z).
+// Per-model detail anchors measured from the GLB bounding boxes at scale
+// (1.25, 1.15, 1.75), rescaled below to the applied fleet scale
+// (1.15, 1.05, 1.55) - they were previously used unscaled, ~13% too long.
+// Front is +z (wheel-front parts sit at +z).
 // [roofY, roofSnowLength, roofSnowZ, halfWidth, mirrorY, mirrorZ, rearZ]
 // Wheels are separate modelled parts in every Kenney vehicle, so the added
 // detail is snow on the roof, mirror housings and a rear plate.
@@ -2039,6 +2554,14 @@ const KENNEY_DETAIL = {
   firetruck: [1.93, 4.6, -0.4, 0.94, 1.45, 1.8, -2.98],
   'garbage-truck': [1.8, 3.6, -0.7, 1.0, 1.4, 1.95, -3.02],
 };
+for (const key of Object.keys(KENNEY_DETAIL)) {
+  const [roofY, roofLen, roofZ, halfW, mirrorY, mirrorZ, rearZ] = KENNEY_DETAIL[key];
+  KENNEY_DETAIL[key] = [
+    roofY * (1.05 / 1.15), roofLen * (1.55 / 1.75), roofZ * (1.55 / 1.75),
+    halfW * (1.15 / 1.25), mirrorY * (1.05 / 1.15), mirrorZ * (1.55 / 1.75),
+    rearZ * (1.55 / 1.75),
+  ];
+}
 function addKenneyFleet(scene) {
   let seed = 20261216;
   const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
@@ -2063,7 +2586,7 @@ function addKenneyFleet(scene) {
     const cx = x + Math.sin(heading) * shift;
     const cz = z + Math.cos(heading) * shift;
     if (PLACEMENT) PLACEMENT.cars.push([cx, cz, heading, name]);
-    for (const s of [-1.6, 0, 1.6]) addCollider(cx + Math.sin(heading) * s, cz + Math.cos(heading) * s, 1.3);
+    for (const s of [-1.35, 0, 1.35]) addCollider(cx + Math.sin(heading) * s, cz + Math.cos(heading) * s, 1.15);
     if (!assignments.has(name)) assignments.set(name, []);
     assignments.get(name).push([cx, cz, heading]);
   }
@@ -2276,8 +2799,10 @@ function addLampsAndBanners(scene) {
     const c = document.createElement('canvas'); c.width = 128; c.height = 320;
     const g = c.getContext('2d');
     g.fillStyle = '#16294d'; g.fillRect(0, 0, 128, 320);
-    g.fillStyle = '#ffffff'; g.font = '700 74px Arial'; g.textAlign = 'center';
-    'TRINE'.split('').forEach((ch, i) => g.fillText(ch, 64, 78 + i * 56));
+    g.fillStyle = '#e8c766'; g.font = '700 84px Georgia, serif'; g.textAlign = 'center';
+    g.fillText('T', 64, 92);
+    g.fillStyle = '#ffffff'; g.font = '700 54px Arial';
+    'TRINE'.split('').forEach((ch, i) => g.fillText(ch, 64, 168 + i * 42));
     const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; return tex;
   })();
   const bannerMat = new THREE.MeshStandardMaterial({ map: bannerTex, side: THREE.DoubleSide, roughness: 0.8 });
@@ -2312,16 +2837,17 @@ function addLampsAndBanners(scene) {
     bracket.position.set(perpX * 0.28, 5.95, perpZ * 0.28);
     bracket.rotation.y = angle + Math.PI / 2;
     lampGroup.add(bracket);
-    const banner = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 2.75), bannerMat);
-    banner.position.set(perpX * 0.55, 4.5, perpZ * 0.55);
+    // Shorter banner + lower wreath: spans no longer overlap.
+    const banner = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 2.4), bannerMat);
+    banner.position.set(perpX * 0.55, 4.65, perpZ * 0.55);
     banner.rotation.y = angle;
     lampGroup.add(banner);
     const wreath = new THREE.Mesh(wreathGeo, wreathMat);
-    wreath.position.set(perpX * 0.55, 3.1, perpZ * 0.55);
+    wreath.position.set(perpX * 0.55, 2.65, perpZ * 0.55);
     wreath.rotation.y = angle;
     lampGroup.add(wreath);
     const bow = new THREE.Mesh(new THREE.SphereGeometry(0.2, 8, 8), mat('#b3232a'));
-    bow.position.set(perpX * 0.55, 2.62, perpZ * 0.55);
+    bow.position.set(perpX * 0.55, 2.15, perpZ * 0.55);
     lampGroup.add(bow);
     lampGroup.position.set(x, heightAt(x, z), z);
     lampGroup.userData.noDrape = true;
@@ -2404,11 +2930,17 @@ function addParkingLines(scene) {
   const m4 = new THREE.Matrix4(); const v = new THREE.Vector3();
   const one = new THREE.Vector3(1, 1, 1);
   let idx = 0;
+  const drawnSides = new Set();
   spots.forEach(([x, z, angle], i) => {
     const rx = Math.cos(angle); const rz = -Math.sin(angle); // right
     const fx = Math.sin(angle); const fz = Math.cos(angle); // nose/aisle
     for (const side of [-1.35, 1.35]) {
       const lx = x + rx * side; const lz = z + rz * side;
+      // Shared boundary between adjacent stalls drawn once (coincident
+      // quads z-fought).
+      const key = `${lx.toFixed(1)},${lz.toFixed(1)},${angle.toFixed(2)}`;
+      if (drawnSides.has(key)) continue;
+      drawnSides.add(key);
       v.set(lx, heightAt(lx, lz) + 0.045, lz);
       m4.compose(v, slopeQuaternion(lx, lz, angle), one);
       sides.setMatrixAt(idx, m4); idx += 1;
@@ -2418,6 +2950,7 @@ function addParkingLines(scene) {
     m4.compose(v, slopeQuaternion(hx, hz, angle), one);
     heads.setMatrixAt(i, m4);
   });
+  sides.count = idx;
   sides.userData.noDrape = true; heads.userData.noDrape = true;
   tag(sides, 'parkingLines'); tag(heads, 'parkingLineHeads');
   scene.add(sides); scene.add(heads);
@@ -2461,7 +2994,13 @@ function addDugout(scene, x, z, yaw, length = 11) {
   group.userData.noDrape = true;
   tag(group, 'dugout');
   scene.add(group);
-  addCollider(x, z, length / 2.6);
+  // Collider chain along the back wall (one central circle blocked the
+  // open front and left both ends walk-through).
+  for (let lx = -length / 2 + 0.6; lx <= length / 2 - 0.6; lx += 2.0) {
+    const wx = x + lx * Math.cos(yaw) - 1.5 * Math.sin(yaw);
+    const wz = z - lx * Math.sin(yaw) - 1.5 * Math.cos(yaw);
+    addCollider(wx, wz, 1.05);
+  }
 }
 
 // Baseball/softball diamond with home at the NW corner, foul lines east
@@ -2499,22 +3038,66 @@ function addDiamond(scene, centre, basepath, foulEastX, foulSouthZ, label) {
     dSegment(scene, 'basepaths', ax, az, bx, bz, 1.15, 0.04, '#d9b380', 'paint', 0.045);
   }
   // Warning-track arc of dirt inside the outfield fence line.
+  const trackR = Math.min(foulEastX - home[0], foulSouthZ - home[1]) - 3;
+  for (let a = 0; a < Math.PI / 2; a += Math.PI / 36) {
+    const a2 = a + Math.PI / 36;
+    dSegment(scene, 'warningTrack',
+      home[0] + Math.cos(a) * trackR, home[1] + Math.sin(a) * trackR,
+      home[0] + Math.cos(a2) * trackR, home[1] + Math.sin(a2) * trackR,
+      3.0, 0.04, '#c9a06a', 'paint', 0.045);
+  }
   const isSoftball = basepath < 20;
+  // Regulation pitching distance on the home-2B axis (Jannen mound was
+  // at the square centre, 19.4 m; regulation 18.44 m. Softball 13.11 m).
+  const pitchDist = isSoftball ? 13.11 : 18.44;
+  const moundX = home[0] + pitchDist / Math.SQRT2;
+  const moundZ = home[1] + pitchDist / Math.SQRT2;
   const mound = new THREE.Mesh(
     new THREE.CylinderGeometry(isSoftball ? 2.44 : 2.7, isSoftball ? 2.44 : 3.4, isSoftball ? 0.06 : 0.5, 16), dirt);
-  mound.position.set(centre.x, heightAt(centre.x, centre.z) + (isSoftball ? 0.04 : 0.1), centre.z);
+  mound.position.set(moundX, heightAt(moundX, moundZ) + (isSoftball ? 0.04 : 0.1), moundZ);
   mound.userData.noDrape = true;
   tag(mound, 'mound');
   scene.add(mound);
   const rubber = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.1, 0.2), mat('#f2f3ee'));
-  rubber.position.set(centre.x, heightAt(centre.x, centre.z) + (basepath < 20 ? 0.1 : 0.38), centre.z);
+  rubber.position.set(moundX, heightAt(moundX, moundZ) + (isSoftball ? 0.1 : 0.38), moundZ);
+  rubber.rotation.y = Math.PI / 4;
   rubber.userData.noDrape = true;
   tag(rubber, 'pitchingRubber');
   scene.add(rubber);
+  // Backstop: mesh arc behind home (NW) with posts, top rail, colliders.
+  const backstopMat = mat('#39444a', { transparent: true, opacity: 0.45, side: THREE.DoubleSide });
+  for (let i = 0; i < 6; i += 1) {
+    const a1 = Math.PI + (i / 6) * Math.PI / 2;
+    const a2 = Math.PI + ((i + 1) / 6) * Math.PI / 2;
+    const x1 = home[0] + Math.cos(a1) * 7.5; const z1 = home[1] + Math.sin(a1) * 7.5;
+    const x2 = home[0] + Math.cos(a2) * 7.5; const z2 = home[1] + Math.sin(a2) * 7.5;
+    const segLen = Math.hypot(x2 - x1, z2 - z1);
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(segLen, 4.6), backstopMat);
+    mesh.position.set((x1 + x2) / 2, heightAt((x1 + x2) / 2, (z1 + z2) / 2) + 2.3, (z1 + z2) / 2);
+    mesh.rotation.y = Math.atan2(x2 - x1, z2 - z1) + Math.PI / 2;
+    mesh.userData.noDrape = true;
+    tag(mesh, 'backstopMesh');
+    scene.add(mesh);
+    addCollider((x1 + x2) / 2, (z1 + z2) / 2, segLen / 2);
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.11, 4.8, 7), mat('#39444a'));
+    post.position.set(x1, heightAt(x1, z1) + 2.4, z1);
+    post.userData.noDrape = true;
+    tag(post, 'backstopPost');
+    scene.add(post);
+  }
+  // Foul poles at the outfield fence corners.
+  for (const [fx, fz] of [[foulEastX, home[1]], [home[0], foulSouthZ]]) {
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.18, 9, 8), mat('#e8c33c'));
+    pole.position.set(fx, heightAt(fx, fz) + 4.5, fz);
+    pole.userData.noDrape = true;
+    tag(pole, 'foulPole');
+    scene.add(pole);
+    addCollider(fx, fz, 0.4);
+  }
   if (PLACEMENT) {
     PLACEMENT.diamonds.push({
       label, home, first, second, third,
-      mound: [centre.x, centre.z], foulEastX, foulSouthZ,
+      mound: [moundX, moundZ], pitchDist, foulEastX, foulSouthZ,
     });
   }
   return { home, first, second, third };
@@ -2547,30 +3130,48 @@ function addMapFeatures(scene) {
       for (const dz of [-11.9, 11.9]) {
         addDrapedPlane(scene, 10.2, 0.28, x, z + dz, lineMat, 0.075, 0, 'tennisLine');
       }
-      const net = new THREE.Mesh(new THREE.BoxGeometry(11.4, 1.5, 0.12),
-        mat('#20303a', { transparent: true, opacity: 0.85 }));
-      net.position.set(x, heightAt(x, z) + 0.32, z);
+      const net = new THREE.Mesh(new THREE.BoxGeometry(11.4, 1.07, 0.08),
+        mat('#20303a', { transparent: true, opacity: 0.55 }));
+      net.position.set(x, heightAt(x, z) + 0.535, z);
       net.userData.noDrape = true;
       tag(net, 'netTennis');
       scene.add(net);
     }
     if (PLACEMENT) PLACEMENT.tennisCourts = centres;
     const fenceMat = mat('#2c5c40', { transparent: true, opacity: 0.5, side: THREE.DoubleSide });
-    const fenceRun = (x, z, wdt, rot) => {
-      const fenceGeo = new THREE.PlaneGeometry(wdt, 3.5, Math.ceil(wdt / 4), 1);
-      const pos = fenceGeo.attributes.position;
+    const fenceRun = (x, z, wdt, rot, gate = false) => {
       const cos = Math.cos(rot); const sin = Math.sin(rot);
+      if (gate && wdt > 10) {
+        // 2.4 m gate gap at the centre of the south fence.
+        const half = (wdt - 2.4) / 2;
+        const off = 1.2 + half / 2;
+        fenceRun(x - cos * off, z + sin * off, half, rot);
+        fenceRun(x + cos * off, z - sin * off, half, rot);
+        return;
+      }
+      const fenceGeo = new THREE.PlaneGeometry(wdt, 3.2, Math.ceil(wdt / 4), 1);
+      const pos = fenceGeo.attributes.position;
       for (let i = 0; i < pos.count; i += 1) {
         const lx = pos.getX(i);
         pos.setY(i, pos.getY(i) + heightAt(x + lx * cos, z - lx * sin) - heightAt(x, z));
       }
       fenceGeo.computeVertexNormals();
       const fence = new THREE.Mesh(fenceGeo, fenceMat);
-      fence.position.set(x, heightAt(x, z) + 1.45, z);
+      fence.position.set(x, heightAt(x, z) + 1.6, z);
       fence.rotation.y = rot;
       fence.userData.noDrape = true;
       tag(fence, 'fenceTennis');
       scene.add(fence);
+      // Posts + collider chain (fences were walk-through).
+      for (let lx = -wdt / 2; lx <= wdt / 2 + 0.1; lx += 5) {
+        const px = x + lx * cos; const pz = z - lx * sin;
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 3.3, 6), mat('#2c5c40'));
+        post.position.set(px, heightAt(px, pz) + 1.65, pz);
+        post.userData.noDrape = true;
+        tag(post, 'fenceTennisPost');
+        scene.add(post);
+        addCollider(px, pz, 2.6);
+      }
     };
     for (const group of [centres.slice(0, 2), centres.slice(2)]) {
       if (!group.length) continue;
@@ -2578,7 +3179,7 @@ function addMapFeatures(scene) {
       const maxX = Math.max(...group.map(([x]) => x)) + 9;
       const midX = (minX + maxX) / 2;
       fenceRun(midX, -89.1, maxX - minX, 0);
-      fenceRun(midX, -58.1, maxX - minX, 0);
+      fenceRun(midX, -58.1, maxX - minX, 0, true); // south gate
       fenceRun(minX, -73.6, 31, Math.PI / 2);
       fenceRun(maxX, -73.6, 31, Math.PI / 2);
     }
@@ -2695,16 +3296,43 @@ function addMapFeatures(scene) {
     panel.position.y = 11.5;
     panel.castShadow = true;
     board.add(panel);
-    const text = makeLabel('TRINE THUNDER', '#e8c766', 10.5);
-    text.position.set(0, 11.5, 0.55);
-    board.add(text);
+    // Fixed scoreboard face: lettering + score/clock blocks (was a
+    // floating billboard sprite on a blank panel).
+    const sbCanvas = document.createElement('canvas');
+    sbCanvas.width = 1024; sbCanvas.height = 512;
+    const sg = sbCanvas.getContext('2d');
+    sg.fillStyle = '#16294d'; sg.fillRect(0, 0, 1024, 512);
+    sg.strokeStyle = '#e8c766'; sg.lineWidth = 10;
+    sg.strokeRect(16, 16, 992, 480);
+    sg.fillStyle = '#e8c766';
+    sg.textAlign = 'center'; sg.textBaseline = 'middle';
+    sg.font = 'bold 118px Georgia, serif';
+    sg.fillText('TRINE THUNDER', 512, 118);
+    sg.font = 'bold 92px Arial';
+    sg.fillStyle = '#f2f3ee';
+    sg.fillText('HOME  28', 280, 300);
+    sg.fillText('GUEST  21', 744, 300);
+    sg.font = 'bold 84px Arial';
+    sg.fillStyle = '#e8c766';
+    sg.fillText('4TH  1:24', 512, 428);
+    const sbTex = new THREE.CanvasTexture(sbCanvas);
+    sbTex.colorSpace = THREE.SRGBColorSpace;
+    sbTex.anisotropy = 4;
+    const face = new THREE.Mesh(
+      new THREE.PlaneGeometry(11.3, 5.4),
+      new THREE.MeshStandardMaterial({ map: sbTex, roughness: 0.7 }),
+    );
+    face.position.set(0, 11.5, 0.28);
+    board.add(face);
     board.position.set(106, 0, 88);
     board.rotation.y = -Math.PI * 0.75;
     board.position.y = terrainRange([[102, 92], [110, 84]]).min - 0.05;
     board.userData.noDrape = true;
     tag(board, 'scoreboard');
     scene.add(board);
-    addCollider(106, 88, 1.2);
+    for (let lx = -5; lx <= 5; lx += 2.5) {
+      addCollider(106 - lx * Math.SQRT1_2, 88 + lx * Math.SQRT1_2, 1.0);
+    }
   }
 }
 
@@ -2738,6 +3366,54 @@ function stringLights(scene, from, to, sag = 1.6, bulbs = 14) {
   });
 }
 
+// Fixed lettering plane on a wall/facade (v0.35.0): replaces floating
+// billboard sprites for building signage.
+function fixedSignPlane(scene, {
+  text, w, h, x, y, z, rotY = 0, bg = '#17365d', fg = '#f2c94c', tagName = 'fixedSign',
+}) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1024; canvas.height = Math.max(64, Math.round(1024 * h / w));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = fg; ctx.lineWidth = 6;
+  ctx.strokeRect(10, 10, canvas.width - 20, canvas.height - 20);
+  ctx.fillStyle = fg;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  let size = canvas.height * 0.52;
+  ctx.font = `bold ${size}px Georgia, serif`;
+  while (ctx.measureText(text).width > canvas.width - 90 && size > 18) {
+    size -= 4;
+    ctx.font = `bold ${size}px Georgia, serif`;
+  }
+  ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 2);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, h),
+    new THREE.MeshStandardMaterial({ map: tex, roughness: 0.7 }),
+  );
+  mesh.position.set(x, y, z);
+  mesh.rotation.y = rotY;
+  mesh.userData.noDrape = true;
+  tag(mesh, tagName);
+  scene.add(mesh);
+  return mesh;
+}
+// Shallow segment-of-circle end cap for a barrel roof: only the part of
+// the disc above the eave chord, never the sector down to the axis
+// (capped cylinder sectors hung fins far below the eaves).
+function barrelEndCap(radius, halfSpan, material) {
+  const halfAngle = Math.asin(Math.min(1, halfSpan / radius));
+  const shape = new THREE.Shape();
+  shape.absarc(0, 0, radius, Math.PI / 2 - halfAngle, Math.PI / 2 + halfAngle, false);
+  shape.closePath();
+  const geo = new THREE.ShapeGeometry(shape, 24);
+  geo.translate(0, -radius * Math.cos(halfAngle), 0); // chord at y=0
+  const mesh = new THREE.Mesh(geo, material);
+  mesh.userData.noDrape = true;
+  return mesh;
+}
 function addLandmarks(scene) {
   const place = (name) => CAMPUS_LOCATIONS.find((p) => p.name.includes(name));
   const white = mat('#f2f3ee', { roughness: 0.55 });
@@ -2855,8 +3531,20 @@ function addLandmarks(scene) {
     }
     // Foliage cone radius is ~1.25x scale from 0.5x scale up, so the
     // trunk must clear paths/roads by more than the cone radius.
-    if (roadEdgeDistance(uc.x - 34, uc.z + 38) > 2.8) addTree(scene, uc.x - 34, uc.z + 38, 2.1, true);
-    if (roadEdgeDistance(uc.x + 38, uc.z + 38) > 2.6) addTree(scene, uc.x + 38, uc.z + 38, 1.9, true);
+    if (roadEdgeDistance(uc.x - 34, uc.z + 38) > 2.8) {
+      addTree(scene, uc.x - 34, uc.z + 38, 2.1, true);
+      if (PLACEMENT) PLACEMENT.festiveTrees = (PLACEMENT.festiveTrees || 0) + 1;
+    }
+    // East pair member: the intended spot sits 0.3 m inside the road
+    // ribbon, so walk fallback candidates until one clears (v0.35.0).
+    for (const [dx, dz] of [[38, 38], [42, 34], [36, 30], [44, 42], [34, 44], [46, 30]]) {
+      if (roadEdgeDistance(uc.x + dx, uc.z + dz) > 2.6
+        && !inAnyBuilding(uc.x + dx, uc.z + dz)) {
+        addTree(scene, uc.x + dx, uc.z + dz, 1.9, true);
+        if (PLACEMENT) PLACEMENT.festiveTrees = (PLACEMENT.festiveTrees || 0) + 1;
+        break;
+      }
+    }
   }
 
   // T. Furth Center neoclassical portico: 4 cream columns, pediment, steps,
@@ -2885,23 +3573,31 @@ function addLandmarks(scene) {
     pediment.position.set(0, 13.15, -1.4);
     pediment.castShadow = true;
     portico.add(pediment);
+    // Steps/cheeks/urns pulled north of the Maumee ribbon (v0.35.0):
+    // the old flight ended 1.6 m inside the carriageway, urns on asphalt.
     for (let i = 0; i < 12; i += 1) {
       const step = new THREE.Mesh(new THREE.BoxGeometry(20 - i * 0.45, 0.18, 0.62), mat('#b9b4a6'));
-      step.position.set(0, 0.1 + i * 0.18, 5.2 - i * 0.45);
+      step.position.set(0, 0.1 + i * 0.18, 3.2 - i * 0.38);
       portico.add(step);
     }
     for (const sx of [-10.4, 10.4]) {
-      const cheek = new THREE.Mesh(new THREE.BoxGeometry(0.7, 1.5, 6.4), cream);
-      cheek.position.set(sx, 0.75, 2.6);
+      const cheek = new THREE.Mesh(new THREE.BoxGeometry(0.7, 1.5, 4.4), cream);
+      cheek.position.set(sx, 0.75, 1.4);
       portico.add(cheek);
       const urn = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.38, 1.0, 10), cream);
-      urn.position.set(sx, 2.0, 5.4);
+      urn.position.set(sx, 2.0, 3.2);
       portico.add(urn);
+      addCollider(furth.x + sx, furth.z + 18.4, 0.9);
     }
-    // Three dark double doors + inscription band on the entablature.
+    for (let i = 0; i < 4; i += 1) {
+      addCollider(furth.x - 8.4 + i * 5.6, furth.z + 17, 0.95);
+    }
+    // Three dark double doors ON the south wall plane (local z -4.3 =
+    // world z -408.2, the footprint edge; they floated 2.6 m south of
+    // the wall) + inscription lettering added below.
     for (const dx of [-5.6, 0, 5.6]) {
       const door = new THREE.Mesh(new THREE.BoxGeometry(2.4, 4.2, 0.24), mat('#2a2f33'));
-      door.position.set(dx, 2.6, -1.8);
+      door.position.set(dx, 2.6, -4.3);
       portico.add(door);
     }
     const porticoY = terrainRange([
@@ -2912,6 +3608,11 @@ function addLandmarks(scene) {
     portico.userData.noDrape = true;
     tag(portico, 'portico');
     scene.add(portico);
+    fixedSignPlane(scene, {
+      text: 'T. FURTH CENTER FOR PERFORMING ARTS', w: 20, h: 1.15,
+      x: furth.x, y: porticoY + 12.5, z: furth.z + 18.68, rotY: 0,
+      bg: '#ece3cf', fg: '#4a4238', tagName: 'furthInscription',
+    });
     for (let i = 0; i < 3; i += 1) {
       stringLights(scene,
         new THREE.Vector3(furth.x - 8.4 + i * 5.6, porticoY + 10.8, furth.z + 17.8),
@@ -2998,37 +3699,92 @@ function addLandmarks(scene) {
       const [ax2, az2] = at(39, side * 32);
       const standRange = terrainRange([[ax1, az1], [ax2, az2]]);
       const standH = (side > 0 ? 6.5 : 4) + (standRange.max - standRange.min);
-      const stand = new THREE.Mesh(new THREE.BoxGeometry(78, standH, 6), mat('#33597f'));
-      stand.rotation.y = -Math.PI / 4; // local X along U
-      stand.position.set(standCx, standRange.min - 0.1 + standH / 2, standCz);
-      stand.userData.noDrape = true;
-      tag(stand, 'stadiumStand');
-      stand.castShadow = true;
-      scene.add(stand);
+      // Stepped terrace (v0.35.0): five risers climbing away from the
+      // field, each bench row on its own tread. The old solid stand box
+      // (b 29..35) swallowed bench rows 4-5 (b 30.1/31.4) whole.
       for (let row = 0; row < 5; row += 1) {
+        const treadTop = standRange.min - 0.1 + 0.8 + row * 1.05;
+        const [tx, tz] = at(0, side * (26.55 + row * 1.3));
+        const tread = new THREE.Mesh(
+          new THREE.BoxGeometry(78, treadTop - (standRange.min - 0.6), 1.7),
+          mat('#33597f'),
+        );
+        tread.rotation.y = -Math.PI / 4; // local X along U
+        tread.position.set(tx, (treadTop + standRange.min - 0.6) / 2, tz);
+        tread.userData.noDrape = true;
+        tag(tread, 'stadiumTerrace');
+        tread.castShadow = true;
+        scene.add(tread);
         for (const segT of [-28.5, -9.5, 9.5, 28.5]) { // aisle gaps
           const [bx, bz] = at(segT, side * (26.2 + row * 1.3));
           const bench = new THREE.Mesh(new THREE.BoxGeometry(17, 0.35, 1.1), mat('#aeb8ba'));
           bench.rotation.y = -Math.PI / 4;
-          bench.position.set(bx, standRange.min - 0.1 + 1 + row * 1.05, bz);
+          bench.position.set(bx, treadTop + 0.18, bz);
           bench.userData.noDrape = true;
           tag(bench, 'stadiumBench');
           scene.add(bench);
         }
       }
-      addCollider(standCx, standCz, 3.2);
+      const [wallX, wallZ] = at(0, side * 33.6);
+      const backWall = new THREE.Mesh(new THREE.BoxGeometry(78, standH, 0.7), mat('#2d4d73'));
+      backWall.rotation.y = -Math.PI / 4;
+      backWall.position.set(wallX, standRange.min - 0.1 + standH / 2, wallZ);
+      backWall.userData.noDrape = true;
+      tag(backWall, 'stadiumStand');
+      backWall.castShadow = true;
+      scene.add(backWall);
+      // Collider chain along the stand (one r3.2 circle guarded 78 m).
+      for (let a = -36; a <= 36; a += 6) {
+        const [cx2, cz2] = at(a, side * 30.5);
+        addCollider(cx2, cz2, 3.1);
+      }
+      if (PLACEMENT && PLACEMENT.stadium) {
+        PLACEMENT.stadium[side > 0 ? 'neTerraceTopRow' : 'swTerraceTopRow'] =
+          +(standRange.min - 0.1 + 0.8 + 4 * 1.05).toFixed(2);
+      }
     }
-    // Press box on the NE main stand.
+    // Press box on the NE main stand, on legs (it floated ~0.6 m above
+    // the stand with no supports), glazed front + fixed lettering.
     {
       const [px, pz] = at(0, 33.5);
+      const groundY = heightAt(px, pz);
+      const pressBottom = groundY + 6.0;
+      for (const aOff of [-7, -2.4, 2.4, 7]) {
+        const [lx, lz] = at(aOff, 33.5);
+        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.45, 6.4, 0.45), mat('#39444a'));
+        leg.position.set(lx, heightAt(lx, lz) + 3.0, lz);
+        leg.userData.noDrape = true;
+        tag(leg, 'pressBoxLeg');
+        scene.add(leg);
+      }
       const press = new THREE.Mesh(new THREE.BoxGeometry(16, 3.2, 4.5),
         mat('#39444a', { roughness: 0.6 }));
       press.rotation.y = -Math.PI / 4;
-      press.position.set(px, heightAt(px, pz) + 8.6, pz);
+      press.position.set(px, pressBottom + 1.6, pz);
       press.userData.noDrape = true;
       tag(press, 'pressBox');
       press.castShadow = true;
       scene.add(press);
+      const [glassX, glassZ] = at(0, 31.15);
+      const pressGlass = new THREE.Mesh(
+        new THREE.BoxGeometry(14.6, 1.7, 0.18),
+        mat('#b9d4e2', { metalness: 0.25, roughness: 0.18, emissive: '#5a6d2a', emissiveIntensity: 0.18 }),
+      );
+      pressGlass.rotation.y = -Math.PI / 4;
+      pressGlass.position.set(glassX, pressBottom + 1.95, glassZ);
+      pressGlass.userData.noDrape = true;
+      tag(pressGlass, 'pressBoxGlass');
+      scene.add(pressGlass);
+      const [signX, signZ] = at(0, 31.05);
+      fixedSignPlane(scene, {
+        text: 'ZOLLNER STADIUM', w: 11, h: 1.1,
+        x: signX, y: pressBottom + 0.55, z: signZ, rotY: -Math.PI / 4,
+        tagName: 'pressBoxSign',
+      });
+      if (PLACEMENT && PLACEMENT.stadium) {
+        PLACEMENT.stadium.pressBoxBottomAboveTerrain = 6.0;
+        PLACEMENT.stadium.pressBoxLegs = 4;
+      }
     }
     // Floodlights at the four field corners, grounded, toned emissive.
     for (const a of [-58, 58]) {
@@ -3047,6 +3803,21 @@ function addLandmarks(scene) {
         head.userData.noDrape = true;
         tag(head, 'floodlightHead');
         scene.add(head);
+        // Lamp grid on the head face (soft emissive, no blinding light).
+        const toCentre = Math.atan2(C[0] - fx, C[1] - fz);
+        for (let r = 0; r < 3; r += 1) {
+          for (let c = 0; c < 6; c += 1) {
+            const lx = fx + Math.cos(toCentre) * (c - 2.5) * 0.72 + Math.sin(toCentre) * 0.3;
+            const lz = fz - Math.sin(toCentre) * (c - 2.5) * 0.72 + Math.cos(toCentre) * 0.3;
+            const lamp = new THREE.Mesh(new THREE.CircleGeometry(0.27, 10),
+              mat('#eef2e4', { emissive: '#d8e2cc', emissiveIntensity: 0.35, side: THREE.DoubleSide }));
+            lamp.position.set(lx, gy + 24.05 + r * 0.58, lz);
+            lamp.lookAt(C[0], gy + 18, C[1]);
+            lamp.userData.noDrape = true;
+            tag(lamp, 'floodlightLamp');
+            scene.add(lamp);
+          }
+        }
         addCollider(fx, fz, 0.6);
       }
     }
@@ -3058,23 +3829,54 @@ function addLandmarks(scene) {
   for (const [name, color] of [['Thunder Ice Arena', '#b9cbd6'], ['Athletic and Recreation Center', '#f4f4f0']]) {
     const p = place(name);
     if (!p) continue;
-    // Shallow barrel segment: spring line at the eaves, crown ~5 m above,
-    // spanning most of the hall depth (old deep half-cylinder was buried).
-    const span = Math.min(p.w, p.d) * 0.92;
+    // Shallow barrel segment clamped inside the footprint bbox, axis
+    // along its long extent, OPEN-ENDED shell + shallow segment end
+    // caps (v0.35.0): capped cylinder sectors hung triangular fins
+    // 55-116 m below the eaves, through the walls and ground.
+    const footprint = BUILDINGS.find((b) => b.name && p.name.startsWith(b.name.split('/')[0].trim()))
+      || BUILDINGS.find((b) => b.name === p.name);
+    const [bMinX, bMaxX, bMinZ, bMaxZ] = footprint
+      ? polyBBox(footprint.poly) : [p.x - p.w / 2, p.x + p.w / 2, p.z - p.d / 2, p.z + p.d / 2];
+    const axisZ = (bMaxZ - bMinZ) >= (bMaxX - bMinX);
+    const span = Math.min(Math.min(p.w, p.d) * 0.92,
+      (axisZ ? bMaxX - bMinX : bMaxZ - bMinZ) - 2);
+    const length = Math.min(Math.min(110, Math.max(p.w, p.d) * 0.94),
+      (axisZ ? bMaxZ - bMinZ : bMaxX - bMinX) - 2);
+    const cx = (bMinX + bMaxX) / 2; const cz = (bMinZ + bMaxZ) / 2;
     const rise = 5;
     const radius = (span * span / 4 + rise * rise) / (2 * rise);
     const theta = 2 * Math.asin((span / 2) / radius);
+    const shellMat = mat(color, { roughness: 0.65, side: THREE.DoubleSide });
     const barrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(radius, radius, Math.min(110, Math.max(p.w, p.d) * 0.94), 26, 1, false, Math.PI / 2 - theta / 2, theta),
-      mat(color, { roughness: 0.65, side: THREE.DoubleSide }),
+      new THREE.CylinderGeometry(radius, radius, length, 26, 1, true, Math.PI / 2 - theta / 2, theta),
+      shellMat,
     );
     barrel.rotation.z = Math.PI / 2;
-    barrel.rotation.y = p.d > p.w ? Math.PI / 2 : 0;
-    barrel.position.set(p.x, buildingTopY(name) + rise - radius, p.z);
+    barrel.rotation.y = axisZ ? Math.PI / 2 : 0;
+    const eavesY = buildingTopY(name);
+    barrel.position.set(cx, eavesY + rise - radius, cz);
     barrel.userData.noDrape = true;
     tag(barrel, 'barrelRoof');
     barrel.castShadow = true;
     scene.add(barrel);
+    for (const end of [-1, 1]) {
+      const capMesh = barrelEndCap(radius, span / 2, shellMat);
+      if (axisZ) {
+        capMesh.position.set(cx, eavesY, cz + end * length / 2);
+      } else {
+        capMesh.rotation.y = Math.PI / 2;
+        capMesh.position.set(cx + end * length / 2, eavesY, cz);
+      }
+      tag(capMesh, 'barrelEndCap');
+      scene.add(capMesh);
+    }
+    if (PLACEMENT) {
+      (PLACEMENT.barrels = PLACEMENT.barrels || []).push({
+        name, span: +span.toFixed(1), length: +length.toFixed(1),
+        axis: axisZ ? 'z' : 'x', bottomAtEaves: true,
+        bbox: [bMinX, bMaxX, bMinZ, bMaxZ].map((v) => +v.toFixed(1)),
+      });
+    }
   }
   // Thunder Dome: open-sided barrel shell on posts over the practice
   // pitch (a structure at last, without walling off the field or the
@@ -3092,11 +3894,27 @@ function addLandmarks(scene) {
     tag(shell, 'thunderDome');
     shell.castShadow = true;
     scene.add(shell);
-    // Enclosed inflatable dome: navy base band + closed ends + colliders.
-    const domeBase = new THREE.Mesh(new THREE.BoxGeometry(64, 2.2, 52), mat('#1b3a6b', { roughness: 0.8 }));
-    domeBase.position.set(dome.x, gy + 1.1, dome.z);
-    domeBase.userData.noDrape = true; tag(domeBase, 'thunderDomeBase');
-    scene.add(domeBase);
+    // Hollow navy base band (v0.35.0): four perimeter walls + interior
+    // turf, not a solid block filling the footprint.
+    const domeWallMat = mat('#1b3a6b', { roughness: 0.8 });
+    for (const side of [-1, 1]) {
+      const longWall = new THREE.Mesh(new THREE.BoxGeometry(64, 2.2, 1.2), domeWallMat);
+      longWall.position.set(dome.x, gy + 1.1, dome.z + side * 25.4);
+      longWall.userData.noDrape = true; tag(longWall, 'thunderDomeBase');
+      scene.add(longWall);
+      const endWall = new THREE.Mesh(new THREE.BoxGeometry(1.2, 2.2, 52), domeWallMat);
+      endWall.position.set(dome.x + side * 31.4, gy + 1.1, dome.z);
+      endWall.userData.noDrape = true; tag(endWall, 'thunderDomeBase');
+      scene.add(endWall);
+    }
+    const domeTurf = new THREE.Mesh(new THREE.BoxGeometry(62, 0.18, 50), mat('#3f7d4a'));
+    domeTurf.position.set(dome.x, gy + 0.12, dome.z);
+    domeTurf.userData.noDrape = true; tag(domeTurf, 'thunderDomeTurf');
+    scene.add(domeTurf);
+    const domeLine = new THREE.Mesh(new THREE.BoxGeometry(56, 0.06, 0.5), mat('#eef0e2'));
+    domeLine.position.set(dome.x, gy + 0.24, dome.z);
+    domeLine.userData.noDrape = true; tag(domeLine, 'thunderDomeLine');
+    scene.add(domeLine);
     for (const dx of [-31.8, 31.8]) {
       const end = new THREE.Mesh(new THREE.CircleGeometry(26, 24, 0, Math.PI),
         mat('#efe9da', { roughness: 0.75, side: THREE.DoubleSide }));
@@ -3105,24 +3923,22 @@ function addLandmarks(scene) {
       end.userData.noDrape = true; tag(end, 'thunderDomeEnd');
       scene.add(end);
     }
-    for (let dx = -30; dx <= 30; dx += 6) {
+    // Colliders on ALL FOUR sides (east/west ends were walk-through
+    // into the solid base). The old internal posts are gone.
+    for (let dx = -30; dx <= 30; dx += 5) {
       addCollider(dome.x + dx, dome.z - 25.5, 2.6);
       addCollider(dome.x + dx, dome.z + 25.5, 2.6);
     }
-    for (const dx of [-30, -10, 10, 30]) {
-      for (const dz of [-24.5, 24.5]) {
-        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 7, 8),
-          mat('#39444a', { metalness: 0.45, roughness: 0.55 }));
-        post.position.set(dome.x + dx, heightAt(dome.x + dx, dome.z + dz) + 3.2, dome.z + dz);
-        post.userData.noDrape = true;
-        tag(post, 'thunderDomePost');
-        scene.add(post);
-        addCollider(dome.x + dx, dome.z + dz, 0.55);
+    for (const side of [-1, 1]) {
+      for (let dz = -24; dz <= 24; dz += 5) {
+        addCollider(dome.x + side * 31.5, dome.z + dz, 2.6);
       }
     }
-    const domeSign = makeLabel('THUNDER DOME', '#e8c766', 14);
-    domeSign.position.set(dome.x, gy + 15.5, dome.z - 20);
-    scene.add(domeSign);
+    fixedSignPlane(scene, {
+      text: 'THUNDER DOME', w: 20, h: 2.6,
+      x: dome.x + 32.15, y: gy + 9, z: dome.z, rotY: Math.PI / 2,
+      tagName: 'thunderDomeSign',
+    });
   }
 
   // Quad fountain, water tower, decorated quad trees.
@@ -3162,14 +3978,22 @@ function addLandmarks(scene) {
       // West tree's cone used to overhang the quad walk at head height
       // (trunk 0.53 m from the path edge, cone radius ~2.5 m): step
       // outward until the whole cone clears paths/roads/buildings.
+      // Both pair members with fallback offsets (the west tree never
+      // placed: every candidate failed clearance at z+12).
       for (const [sign, scale] of [[-1, 2.0], [1, 1.8]]) {
-        for (const dist of [16, 19, 22, 25]) {
-          const tx = feature.x + sign * dist; const tz = feature.z + 12;
-          if (roadEdgeDistance(tx, tz) > scale * 1.35 && !inAnyBuilding(tx, tz)) {
+        let placedTree = false;
+        for (const [dist, dz] of [[25, 12], [22, 12], [19, 12], [16, 12],
+          [19, 4], [16, 20], [28, 2], [14, 6], [30, 16]]) {
+          const tx = feature.x + sign * dist; const tz = feature.z + dz;
+          if (roadEdgeDistance(tx, tz) > scale * 1.35 && !inAnyBuilding(tx, tz)
+            && !inLandKind(tx, tz, 'parking')) {
             addTree(scene, tx, tz, scale, true);
+            if (PLACEMENT) PLACEMENT.festiveTrees = (PLACEMENT.festiveTrees || 0) + 1;
+            placedTree = true;
             break;
           }
         }
+        if (!placedTree && PLACEMENT) PLACEMENT.festiveMissing = (PLACEMENT.festiveMissing || 0) + 1;
       }
     }
     if (feature.kind === 'water_tower') {
@@ -3226,9 +4050,26 @@ function addLandmarks(scene) {
         [feature.x - 4.5, feature.z - 4.5], [feature.x + 4.5, feature.z - 4.5],
         [feature.x - 4.5, feature.z + 4.5], [feature.x + 4.5, feature.z + 4.5],
       ]).min - 0.05, feature.z);
+      // Taper-following brace rings between the legs.
+      const legHalfAt = (y) => 5.2 - ((y + 1.5) / 35.5) * 2.0;
+      for (const level of [9, 18, 27]) {
+        const half = legHalfAt(level);
+        for (const [x1, z1, x2, z2] of [[-half, -half, half, -half], [half, -half, half, half],
+          [half, half, -half, half], [-half, half, -half, -half]]) {
+          const braceLen = Math.hypot(x2 - x1, z2 - z1);
+          const brace = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.13, 0.13, braceLen, 6), mat('#8b979c'),
+          );
+          brace.position.set((x1 + x2) / 2, level, (z1 + z2) / 2);
+          brace.rotation.z = Math.PI / 2;
+          brace.rotation.y = -Math.atan2(z2 - z1, x2 - x1);
+          tower.add(brace);
+        }
+      }
       tower.userData.noDrape = true;
       tag(tower, 'waterTower');
       scene.add(tower);
+      addCollider(feature.x, feature.z, 5.6); // main tower was walk-through
       // Separate white T tower southeast of the quad (was conflated with
       // the ANGOLA tower into one tank carrying both names). The clone
       // must not keep the main tower's lettering planes, and the old
@@ -3252,9 +4093,15 @@ function addLandmarks(scene) {
       tag(tTower, 'waterTowerT');
       scene.add(tTower);
       addCollider(tX, tZ, 5);
-      const tSign = makeLabel('T', '#16294d', 16);
-      tSign.position.set(tX, heightAt(tX, tZ) + 33, tZ + 7);
-      scene.add(tSign);
+      // Fixed T lettering planes on the clone tank (was a billboard).
+      for (const [dx, dz, rotY] of [[0, 7.55, 0], [7.55, 0, Math.PI / 2],
+        [0, -7.55, Math.PI], [-7.55, 0, -Math.PI / 2]]) {
+        fixedSignPlane(scene, {
+          text: 'T', w: 7.5, h: 7.5,
+          x: tX + dx, y: heightAt(tX, tZ) + 32.4, z: tZ + dz, rotY,
+          bg: '#d9e2e6', fg: '#16294d', tagName: 'waterTowerTSign',
+        });
+      }
     }
   }
 
@@ -3274,21 +4121,34 @@ function addLandmarks(scene) {
       for (const sideSign of [1, -1]) {
       const hx = (x0 + x1) / 2 + Math.cos(angle) * 3.6 * sideSign;
       const hz = (z0 + z1) / 2 - Math.sin(angle) * 3.6 * sideSign;
-      const hedgeLen = Math.min(len, 26);
-      // Whole hedge must clear every road/pavement, not just its centre.
-      let hedgeClear = !inAnyBuilding(hx, hz);
-      for (let s = -0.5; s <= 0.51 && hedgeClear; s += 0.125) {
-        const px = hx + Math.sin(angle) * hedgeLen * s;
-        const pz = hz + Math.cos(angle) * hedgeLen * s;
-        if (inAnyBuilding(px, pz) || roadEdgeDistance(px, pz) < 1.2) hedgeClear = false;
-        // Not across parking asphalt / pitches, not blocking a door
-        // approach or a gameplay clearing.
-        if (inLandKind(px, pz, 'parking') || inLandKind(px, pz, 'pitch')
-          || inLandKind(px, pz, 'stadium') || inLandKind(px, pz, 'water')) hedgeClear = false;
-        if (!clearOfGameplay(px, pz)) hedgeClear = false;
-        if (ENTRANCES.some((e) => Math.hypot(e.x + e.outX * 4 - px, e.z + e.outZ * 4 - pz) < 3)) hedgeClear = false;
+      // Whole hedge must clear every road/pavement/building/parking,
+      // sampled every <=0.8 m INCLUDING the end-blob overhang (coarse
+      // length/8 sampling let end blobs sit inside buildings and on
+      // parking). Shrink to fit instead of dropping the hedge.
+      const hedgeFits = (tryLen) => {
+        const extent = tryLen / 2 + 0.9;
+        const steps = Math.max(2, Math.ceil((extent * 2) / 0.8));
+        for (let i = 0; i <= steps; i += 1) {
+          const t = -extent + (i / steps) * extent * 2;
+          const px = hx + Math.sin(angle) * t;
+          const pz = hz + Math.cos(angle) * t;
+          if (inAnyBuilding(px, pz) || roadEdgeDistance(px, pz) < 1.2) return false;
+          if (inLandKind(px, pz, 'parking') || inLandKind(px, pz, 'pitch')
+            || inLandKind(px, pz, 'stadium') || inLandKind(px, pz, 'water')
+            || inLandKind(px, pz, 'fairway') || inLandKind(px, pz, 'green')
+            || inLandKind(px, pz, 'tee')) return false;
+          if (!clearOfGameplay(px, pz)) return false;
+          if (ENTRANCES.some((e) => Math.hypot(e.x + e.outX * 4 - px, e.z + e.outZ * 4 - pz) < 3)) return false;
+        }
+        return true;
+      };
+      let hedgeLen = 0;
+      for (const scale of [1, 0.82, 0.66, 0.52]) {
+        const tryLen = Math.min(len, 26) * scale;
+        if (tryLen < 6) break;
+        if (hedgeFits(tryLen)) { hedgeLen = tryLen; break; }
       }
-      if (!hedgeClear) continue;
+      if (!hedgeLen) continue;
       const hedgeRange = terrainRange([
         [hx - Math.sin(angle) * hedgeLen / 2, hz - Math.cos(angle) * hedgeLen / 2],
         [hx + Math.sin(angle) * hedgeLen / 2, hz + Math.cos(angle) * hedgeLen / 2],
@@ -3298,14 +4158,17 @@ function addLandmarks(scene) {
       const blobs = Math.max(3, Math.round(hedgeLen / 1.6));
       for (let b = 0; b < blobs; b += 1) {
         const t = blobs === 1 ? 0 : b / (blobs - 1) - 0.5;
+        // Per-blob terrain height (group at min height sank uphill blobs).
+        const blobY = heightAt(hx + Math.sin(angle) * t * hedgeLen,
+          hz + Math.cos(angle) * t * hedgeLen) - hedgeRange.min;
         const blob = new THREE.Mesh(new THREE.SphereGeometry(0.62, 10, 8), hedgeMat);
         blob.scale.set(1, 0.72, 1.35);
-        blob.position.set(0, 0, t * hedgeLen);
+        blob.position.set(0, blobY, t * hedgeLen);
         blob.castShadow = true;
         hedge.add(blob);
         const snow = new THREE.Mesh(new THREE.SphereGeometry(0.5, 10, 6), mat('#edf2f7'));
         snow.scale.set(0.9, 0.28, 1.2);
-        snow.position.set(0, 0.42, t * hedgeLen);
+        snow.position.set(0, blobY + 0.42, t * hedgeLen);
         hedge.add(snow);
       }
       hedge.position.set(hx, hedgeRange.min + 0.38, hz);
@@ -3314,9 +4177,12 @@ function addLandmarks(scene) {
       tag(hedge, 'hedge');
       hedge.castShadow = true;
       scene.add(hedge);
-      for (let s = -0.4; s <= 0.41; s += 0.2) {
-        addCollider(hedge.position.x + Math.sin(angle) * Math.min(len, 26) * s,
-          hedge.position.z + Math.cos(angle) * Math.min(len, 26) * s, 0.55);
+      // Collider chain every ~1.6 m (5 colliders over 26 m let the
+      // player walk straight through).
+      const colliderSteps = Math.max(1, Math.round(hedgeLen / 1.6));
+      for (let i = 0; i <= colliderSteps; i += 1) {
+        const t = -hedgeLen / 2 + (i / colliderSteps) * hedgeLen;
+        addCollider(hx + Math.sin(angle) * t, hz + Math.cos(angle) * t, 0.75);
       }
       HEDGE_SEGMENTS.push({ x: hx, z: hz, angle, len: hedgeLen });
       hedgeCount += 1;
@@ -3630,6 +4496,39 @@ function addCampusDetail(scene) {
   const place = (name) => CAMPUS_LOCATIONS.find((p) => p.name.includes(name));
   const GREENS = ['#2e5c3e', '#38684a', '#274f36', '#417552', '#315f43'];
   const CREAM = '#ece3cf';
+  // One instanced textured plane set per sign legend (STOP, speed
+  // limit, pedestrian diamond, ISA glyph) instead of blank boards.
+  const pedSignFaces = [];
+  const isaGroundFaces = [];
+  const isaSignFaces = [];
+  const signFaceMesh = (faces, draw, w, h, tagName, ground = false) => {
+    if (!faces.length) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = 256; canvas.height = Math.round(256 * h / w);
+    draw(canvas.getContext('2d'), canvas.width, canvas.height);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    const mesh = new THREE.InstancedMesh(
+      new THREE.PlaneGeometry(w, h),
+      new THREE.MeshStandardMaterial({ map: tex, transparent: true, side: THREE.DoubleSide, roughness: 0.7 }),
+      faces.length,
+    );
+    const m4 = new THREE.Matrix4(); const v = new THREE.Vector3();
+    const one = new THREE.Vector3(1, 1, 1);
+    faces.forEach((f, i) => {
+      v.set(f.x, f.y, f.z);
+      const quat = ground
+        ? slopeQuaternion(f.x, f.z, f.face).multiply(
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0)))
+        : yawQuat(f.face);
+      m4.compose(v, quat, one);
+      mesh.setMatrixAt(i, m4);
+    });
+    mesh.userData.noDrape = true;
+    tag(mesh, tagName);
+    scene.add(mesh);
+  };
 
   // ----- building facades, trim, roofs, foundation shrubs -----
   const spoutSeen = new Set();
@@ -3646,7 +4545,7 @@ function addCampusDetail(scene) {
       || building.name.includes('Steel Dynamics Inc. Center')
       || building.name.includes('James University Center');
     // Sports halls: sparse high windows only, not residential floors.
-    const sportsHall = /Athletic and Recreation|Hershey|MTI Center|Thunder Ice Arena|Zollner Athletic Stadium/.test(building.name);
+    const sportsHall = /Athletic and Recreation|Hershey|MTI Center|Thunder Ice Arena|Zollner Athletic Stadium|Trine Family Training Center/.test(building.name);
     const cx = building.poly.reduce((n, q) => n + q[0], 0) / building.poly.length;
     const cz = building.poly.reduce((n, q) => n + q[1], 0) / building.poly.length;
     for (let i = 0, j = building.poly.length - 1; i < building.poly.length; j = i, i += 1) {
@@ -3701,7 +4600,12 @@ function addCampusDetail(scene) {
         for (let k = 0; k < n; k += 1) {
           const t = (k + 0.5) / n;
           const wx = ax + (bx - ax) * t; const wz = az + (bz - az) * t;
-          for (let fy = 3.15, floor = 0; fy < height - 1.15 && floor < 4; fy += 3.6, floor += 1) {
+          // Storey rows from height tiers (11 m halls previously read
+          // as 8.5 m blocks; Ford's 3 levels rendered 2 rows).
+          const rowCount = sportsHall ? 3 : height >= 10.5 ? 3 : height >= 6.8 ? 2 : 1;
+          const rowSpacing = rowCount > 1 ? (height - 4.6) / (rowCount - 1) : 3.6;
+          for (let floor = 0; floor < rowCount; floor += 1) {
+            const fy = 3.15 + floor * rowSpacing;
             const px = wx + nx * 0.09; const pz = wz + nz * 0.09;
             if (heightAt(px, pz) > baseY + fy - 1.25) continue; // buried on uphill side
             if (sportsHall && fy < height - 4.6) continue;
@@ -3760,7 +4664,7 @@ function addCampusDetail(scene) {
           const r = 1.05 + hash01(sx, sz) * 0.75;
           if (inBuildingFast(sx, sz) || roadEdgeDistance(sx, sz) < r * 1.25 + 0.3) continue;
           if (ENTRANCES.some((e) => Math.hypot(e.x - sx, e.z - sz) < 4)) continue;
-          if (!clearOfLand(sx, sz, ['parking', 'water', 'pitch', 'stadium'])) continue;
+          if (!clearOfLand(sx, sz, ['parking', 'water', 'pitch', 'stadium', 'fairway', 'green', 'tee', 'bunker', 'golf'])) continue;
           const gy = heightAt(sx, sz);
           dAdd(scene, 'foundationShrubs', 'sphere', 'std', sx, gy + r * 0.32, sz,
             r * 1.25, r * 0.85, r * 1.25, yawQuat(hash01(sz, sx) * 3),
@@ -3779,7 +4683,7 @@ function addCampusDetail(scene) {
           const sz = az + (bz - az) * t + nz * 1.7;
           if (inBuildingFast(sx, sz) || roadEdgeDistance(sx, sz) < 1.1) continue;
           if (ENTRANCES.some((e) => Math.hypot(e.x - sx, e.z - sz) < 4)) continue;
-          if (!clearOfLand(sx, sz, ['parking', 'water', 'pitch', 'stadium'])) continue;
+          if (!clearOfLand(sx, sz, ['parking', 'water', 'pitch', 'stadium', 'fairway', 'green', 'tee', 'bunker', 'golf'])) continue;
           const h = 1.35 + hash01(sx, sz, 11) * 0.8;
           const gy = heightAt(sx, sz);
           dAdd(scene, 'foundationConeShrubs', 'cone', 'std', sx, gy + h / 2 - 0.05, sz,
@@ -3798,7 +4702,7 @@ function addCampusDetail(scene) {
           const uz = az + (bz - az) * t + nz * 1.2;
           if (hash01(ux, uz, 17) > 0.55) continue;
           if (inBuildingFast(ux, uz) || roadEdgeDistance(ux, uz) < 0.9) continue;
-          if (!clearOfLand(ux, uz, ['parking', 'water', 'pitch', 'stadium'])) continue;
+          if (!clearOfLand(ux, uz, ['parking', 'water', 'pitch', 'stadium', 'fairway', 'green', 'tee', 'bunker', 'golf'])) continue;
           if (ENTRANCES.some((e) => Math.hypot(e.x - ux, e.z - uz) < 7)) continue;
           const gy = heightAt(ux, uz);
           dGroundBox(scene, 'utilityCabinets', ux, uz, 0.78, 0.98, 1.3, yaw,
@@ -3849,7 +4753,19 @@ function addCampusDetail(scene) {
       for (const s of [-0.18, 0.18]) {
         const vx = cx + s * (maxX - minX); const vz = cz;
         if (!pointInPoly(vx, vz, building.poly)) continue;
-        dAdd(scene, 'roofVents', 'cyl', 'metal', vx, baseY + height + 4.3, vz,
+        // Vent base at the actual roof surface there (fixed +4.3 floated
+        // ~1.7 m over Forman's 2.6 m low-pitch ridge).
+        let dMin = Infinity;
+        for (let i = 0, j = building.poly.length - 1; i < building.poly.length; j = i, i += 1) {
+          const [ax, az] = building.poly[j]; const [bx, bz] = building.poly[i];
+          const dx = bx - ax; const dz = bz - az;
+          let t = ((vx - ax) * dx + (vz - az) * dz) / ((dx * dx + dz * dz) || 1);
+          t = Math.max(0, Math.min(1, t));
+          dMin = Math.min(dMin, Math.hypot(vx - (ax + t * dx), vz - (az + t * dz)));
+        }
+        const lowPitch = /Forman/.test(building.name);
+        const rise = lowPitch ? Math.min(dMin * 0.3, 2.6) : Math.min(dMin * 0.52, 4.6);
+        dAdd(scene, 'roofVents', 'cyl', 'metal', vx, baseY + height + rise + 0.55, vz,
           0.4, 2.1, 0.4, yawQuat(0), '#8b9494');
       }
     }
@@ -3899,7 +4815,7 @@ function addCampusDetail(scene) {
       dAdd(scene, 'entranceSconces', 'sphere', 'glow', sx + e.outX * 0.14, e.baseY + 2.95,
         sz + e.outZ * 0.14, 0.36, 0.36, 0.36, yawQuat(0), '#ffd88a');
       const [px, pz] = at(s * 3.2, 2.5);
-      if (!inBuildingFast(px, pz) && roadEdgeDistance(px, pz) > -0.4
+      if (!inBuildingFast(px, pz) && roadEdgeDistance(px, pz) > 0.9
         && clearOfLand(px, pz, ['parking', 'water', 'pitch', 'stadium'])) {
         dGroundBox(scene, 'planters', px, pz, 1.55, 0.62, 0.85, yaw, '#8a4f3d', 'std', -0.03);
         const gy = heightAt(px, pz);
@@ -4012,8 +4928,9 @@ function addCampusDetail(scene) {
   });
 
   // ----- roads: curbs, path edges, drains, manholes, reflectors, signs -----
-  const streets = CAMPUS_ROADS.filter((r) => ['primary', 'residential', 'tertiary'].includes(r.cls));
+  const streets = CAMPUS_ROADS.filter((r) => ['primary', 'residential', 'tertiary', 'unclassified'].includes(r.cls));
   const speedSignPts = [];
+  const speedSignFaces = [];
   for (const road of CAMPUS_ROADS) {
     if (road.subtype === 'rail') continue;
     if (road.cls === 'footway') {
@@ -4032,6 +4949,10 @@ function addCampusDetail(scene) {
     for (const side of [-1, 1]) {
       walkRoad(road.points, 6, side * (road.width / 2 + 0.24), (x, z, angle) => {
         if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < 0.1) return;
+        // Dropped-kerb gaps at zebras and junction mouths.
+        if (CROSSINGS.some(([cx2, cz2]) => Math.hypot(x - cx2, z - cz2) < 4.5)) return;
+        if (computeIntersections().some(([jx, jz, arms]) => Math.hypot(x - jx, z - jz)
+          < Math.max(...arms.map((a) => a.width)) / 2 + 1.6)) return;
         if (!clearOfLand(x, z, ['parking', 'pitch', 'stadium', 'water', 'fairway', 'green', 'tee'])) return;
         dGroundBox(scene, 'curbs', x, z, 0.36, 0.18, 6.1, angle,
           hash01(x, z) > 0.5 ? '#b9bcb4' : '#a9aca4', 'std', -0.03);
@@ -4064,11 +4985,11 @@ function addCampusDetail(scene) {
         const gy = heightAt(x, z);
         dAdd(scene, 'speedSignPosts', 'cyl', 'metal', x, gy + 1.5, z,
           0.13, 3.1, 0.13, yawQuat(0), '#5c666b', gy - 0.04);
-        dBox(scene, 'speedLimitSigns', x, gy + 2.85, z, 1.05, 1.35, 0.07, angle, '#f2f3ee');
-        for (const f of [-1, 1]) {
-          dBox(scene, 'speedLimitSignStripes', x + Math.sin(angle) * 0.05 * f, gy + 3.28,
-            z + Math.cos(angle) * 0.05 * f, 1.05, 0.3, 0.04, angle, '#20262b');
-        }
+        // Numeral face collected for one instanced textured mesh.
+        // Limit values are assumed (25 campus / 35 Maumee), not surveyed.
+        speedSignFaces.push({
+          x, y: gy + 2.85, z, angle, limit: road.cls === 'primary' ? 35 : 25,
+        });
         addCollider(x, z, 0.32);
       });
     }
@@ -4076,45 +4997,17 @@ function addCampusDetail(scene) {
   // Stop bars at the footway crossings found by addRoads.
   for (const [x, z, angle, width] of CROSSINGS) {
     for (const s of [-1, 1]) {
-      const bx = x + Math.sin(angle) * s * (width / 2 + 1.1) + Math.cos(angle) * s * width * 0.22;
-      const bz = z + Math.cos(angle) * s * (width / 2 + 1.1) - Math.sin(angle) * s * width * 0.22;
+      // In advance of the zebra in the approach lane (was beyond the
+      // road edge on the sidewalk for most widths).
+      const bx = x + Math.sin(angle) * s * 3.6 + Math.cos(angle) * s * width * 0.22;
+      const bz = z + Math.cos(angle) * s * 3.6 - Math.sin(angle) * s * width * 0.22;
       dGroundBox(scene, 'stopBars', bx, bz, width * 0.42, 0.05, 0.55, angle, '#eef0e2', 'paint', 0.065);
     }
   }
-  // Street intersections: OSM ways split at nodes, so intersections are
-  // shared polyline points where differently-named streets meet.
-  const nodes = new Map();
-  for (const road of streets) {
-    road.points.forEach(([x, z], i) => {
-      const key = `${Math.round(x * 2)},${Math.round(z * 2)}`;
-      if (!nodes.has(key)) nodes.set(key, { x, z, arms: [] });
-      const prev = road.points[i - 1]; const next = road.points[i + 1];
-      for (const other of [prev, next]) {
-        if (!other) continue;
-        const dx = other[0] - x; const dz = other[1] - z;
-        const dl = Math.hypot(dx, dz);
-        if (dl < 4) continue;
-        nodes.get(key).arms.push({
-          name: road.name, width: road.width, dx: dx / dl, dz: dz / dl,
-        });
-      }
-    });
-  }
-  const intersections = [];
-  for (const node of nodes.values()) {
-    const names = new Set(node.arms.map((a) => a.name).filter(Boolean));
-    if (names.size < 2 || node.arms.length < 3) continue;
-    if (inBuildingFast(node.x, node.z)) continue;
-    if (intersections.some(([px, pz]) => Math.hypot(px - node.x, pz - node.z) < 30)) continue;
-    // Dedupe arms pointing the same way (split ways of one street).
-    const arms = [];
-    for (const arm of node.arms) {
-      if (!arms.some((a) => a.dx * arm.dx + a.dz * arm.dz > 0.92)) arms.push(arm);
-    }
-    if (arms.length < 3) continue;
-    intersections.push([node.x, node.z, arms]);
-    if (intersections.length >= 36) break;
-  }
+  // Street intersections from the shared helper (same set the dash
+  // masking and curb gaps use; University Avenue now included).
+  const intersections = computeIntersections();
+  const stopSignFaces = [];
   for (const [x, z, arms] of intersections) {
     const maxOther = Math.max(...arms.map((a) => a.width));
     const cornerProps = []; // stop sign / planters / bollards never overlap
@@ -4123,25 +5016,33 @@ function addCampusDetail(scene) {
     );
     for (const arm of arms) {
       const angle = Math.atan2(arm.dx, arm.dz);
-      const cxp = x + arm.dx * (maxOther / 2 + 2.6);
-      const czp = z + arm.dz * (maxOther / 2 + 2.6);
+      // Zebra set by the CROSS street width for this arm, not the widest
+      // arm overall (Maumee side-street zebras sat 10 m from centre).
+      const crossMax = Math.max(...arms
+        .filter((a) => Math.abs(a.dx * arm.dx + a.dz * arm.dz) < 0.7)
+        .map((a) => a.width), 6);
+      const cxp = x + arm.dx * (crossMax / 2 + 2.6);
+      const czp = z + arm.dz * (crossMax / 2 + 2.6);
       const n = Math.floor(arm.width / 1.7);
       for (let k = 0; k < n; k += 1) {
-        const off = -arm.width / 2 + 1.2 + k * 1.7;
+        const off = (k - (n - 1) / 2) * 1.7;
         const sx = cxp + Math.cos(angle) * off;
         const sz = czp - Math.sin(angle) * off;
         if (inBuildingFast(sx, sz)) continue;
         dGroundBox(scene, 'intersectionCrosswalkStripes', sx, sz,
           0.85, 0.05, 3.1, angle, '#eef0e2', 'paint', 0.07);
       }
-      const bx = x + arm.dx * (maxOther / 2 + 5.4) + Math.cos(angle) * arm.width * 0.22;
-      const bz = z + arm.dz * (maxOther / 2 + 5.4) - Math.sin(angle) * arm.width * 0.22;
+      const bx = x + arm.dx * (crossMax / 2 + 5.4) + Math.cos(angle) * arm.width * 0.22;
+      const bz = z + arm.dz * (crossMax / 2 + 5.4) - Math.sin(angle) * arm.width * 0.22;
       dGroundBox(scene, 'stopBars', bx, bz, arm.width * 0.42, 0.05, 0.55, angle, '#eef0e2', 'paint', 0.065);
     }
     // One stop sign on the right-hand corner of an approach arm,
     // facing the traffic that must stop (the old arbitrary-corner
     // sign faced the intersection centre, back to its own approach).
-    for (const arm of arms) {
+    // Minor approach first: never stop Maumee traffic if a side street
+    // corner works.
+    const armsByPriority = [...arms].sort((a, b) => a.width - b.width);
+    for (const arm of armsByPriority) {
       const rightX = arm.dz; const rightZ = -arm.dx;
       const px = x + arm.dx * (maxOther / 2 + 2.4) + rightX * (arm.width / 2 + 1.1);
       const pz = z + arm.dz * (maxOther / 2 + 2.4) + rightZ * (arm.width / 2 + 1.1);
@@ -4152,10 +5053,12 @@ function addCampusDetail(scene) {
       const face = Math.atan2(arm.dx, arm.dz);
       dAdd(scene, 'stopSignPosts', 'cyl', 'metal', px, gy + 1.55, pz,
         0.13, 3.2, 0.13, yawQuat(0), '#5c666b', gy - 0.04);
-      dAdd(scene, 'stopSigns', 'oct', 'std', px, gy + 3.15, pz,
-        1.55, 1.55, 0.09, yawQuat(face), '#b3232a');
-      dAdd(scene, 'stopSignFaces', 'oct', 'paint', px + Math.sin(face) * 0.06, gy + 3.15,
-        pz + Math.cos(face) * 0.06, 1.18, 1.18, 0.04, yawQuat(face), '#f2f3ee');
+      dAdd(scene, 'stopSigns', 'oct', 'std', px, gy + 3.0, pz,
+        0.92, 0.92, 0.07, yawQuat(face), '#b3232a');
+      stopSignFaces.push({
+        x: px + Math.sin(face) * 0.055, y: gy + 3.0,
+        z: pz + Math.cos(face) * 0.055, face,
+      });
       addCollider(px, pz, 0.32);
       cornerProps.push([px, pz]);
       break;
@@ -4212,34 +5115,38 @@ function addCampusDetail(scene) {
     const wx = x - Math.sin(heading) * 2.15; const wz = z - Math.cos(heading) * 2.15;
     dGroundBox(scene, 'parkingWheelStops', wx, wz, 1.7, 0.15, 0.15, heading, '#a8a499', 'std', 0.0);
   }
-  const accessibleSeen = new Set();
-  for (const e of ENTRANCES) {
-    let best = null;
-    for (const [x, z, heading] of spots) {
-      const d = Math.hypot(x - e.x, z - e.z);
-      if (d < 95 && (!best || d < best.d)) best = { d, x, z, heading };
+  // Accessible stalls allocated per lot in the parking layout (ADA-style
+  // counts, van stalls, reserved from fleet/hero), painted blue with an
+  // ISA glyph, hatched access aisle and a guaranteed sign.
+  for (const a of accessibleStalls()) {
+    dGroundBox(scene, 'accessibleStalls', a.x, a.z, a.van ? 3.4 : 2.7, 0.05, 4.9,
+      a.heading, '#2e5fa3', 'paint', 0.045);
+    isaGroundFaces.push({
+      x: a.x, y: heightAt(a.x, a.z) + 0.085, z: a.z, face: a.heading,
+    });
+    // Access aisle: neighbouring reserved stall, or a painted strip.
+    const aisleX = a.aisleStall ? a.aisleStall.x
+      : a.x + Math.cos(a.heading) * a.aisleSide * 2.1;
+    const aisleZ = a.aisleStall ? a.aisleStall.z
+      : a.z - Math.sin(a.heading) * a.aisleSide * 2.1;
+    dGroundBox(scene, 'accessibleAisles', aisleX, aisleZ,
+      a.aisleStall ? 2.7 : 1.5, 0.045, 4.9, a.heading, '#7fa6c9', 'paint', 0.04);
+    for (let k = -2; k <= 2; k += 1) {
+      const hx = aisleX + Math.sin(a.heading) * k * 1.05;
+      const hz = aisleZ + Math.cos(a.heading) * k * 1.05;
+      dGroundBox(scene, 'accessibleAisleHatch', hx, hz, 2.2, 0.05, 0.28,
+        a.heading + 0.65, '#eef0e2', 'paint', 0.065);
     }
-    if (!best) continue;
-    const key = `${best.x},${best.z}`;
-    if (accessibleSeen.has(key)) continue;
-    accessibleSeen.add(key);
-    dGroundBox(scene, 'accessibleStalls', best.x, best.z, 2.7, 0.05, 4.9,
-      best.heading, '#2e5fa3', 'paint', 0.045);
-    dGroundBox(scene, 'accessibleStallSymbols', best.x, best.z, 0.9, 0.05, 1.3,
-      best.heading, '#f2f3ee', 'paint', 0.075);
-    // Blue sign post at the stall head corner, facing the aisle, so
-    // the accessible stall reads even when a car covers the paint.
-    const signX = best.x - Math.sin(best.heading) * 2.45 + Math.cos(best.heading) * 1.2;
-    const signZ = best.z - Math.cos(best.heading) * 2.45 - Math.sin(best.heading) * 1.2;
-    if (roadEdgeDistance(signX, signZ) < -0.1 || inBuildingFast(signX, signZ)) continue;
-    const sgy = heightAt(signX, signZ);
-    dAdd(scene, 'accessibleSignPosts', 'cyl', 'metal', signX, sgy + 1.05, signZ,
+    const sgy = heightAt(a.sign.x, a.sign.z);
+    dAdd(scene, 'accessibleSignPosts', 'cyl', 'metal', a.sign.x, sgy + 1.05, a.sign.z,
       0.11, 2.15, 0.11, yawQuat(0), '#5c666b', sgy - 0.04);
-    dBox(scene, 'accessibleSigns', signX, sgy + 1.95, signZ,
-      0.72, 0.72, 0.06, best.heading, '#2e5fa3');
-    dBox(scene, 'accessibleSignFaces', signX + Math.sin(best.heading) * 0.045,
-      sgy + 1.95, signZ + Math.cos(best.heading) * 0.045,
-      0.44, 0.44, 0.03, best.heading, '#f2f3ee');
+    dBox(scene, 'accessibleSigns', a.sign.x, sgy + 1.95, a.sign.z,
+      0.72, 0.72, 0.06, a.heading, '#2e5fa3');
+    isaSignFaces.push({
+      x: a.sign.x + Math.sin(a.heading) * 0.045, y: sgy + 1.95,
+      z: a.sign.z + Math.cos(a.heading) * 0.045, face: a.heading,
+    });
+    addCollider(a.sign.x, a.sign.z, 0.3);
   }
   for (const land of CAMPUS_LAND.filter((l) => l.kind === 'parking')) {
     for (let i = 0, j = land.poly.length - 1; i < land.poly.length; j = i, i += 1) {
@@ -4297,7 +5204,7 @@ function addCampusDetail(scene) {
   });
   const clearSpot = (x, z, minRoad) => !inBuildingFast(x, z)
     && roadEdgeDistance(x, z) >= minRoad
-    && clearOfLand(x, z, ['parking', 'water', 'pitch', 'stadium', 'bunker'])
+    && clearOfLand(x, z, ['parking', 'water', 'pitch', 'stadium', 'bunker', 'fairway', 'green', 'tee', 'golf'])
     // Benches/racks/hydrants/shelters/bollards/snow/shrubs never inside
     // a hedge row (9 benches sat in hedges) or a gameplay clearing
     // (crossing bollards stood inside the delivery ring).
@@ -4458,8 +5365,8 @@ function addCampusDetail(scene) {
   for (const [x, z, angle, width] of CROSSINGS) {
     for (const ns of [-1, 1]) {
       for (const ts of [-1, 1]) {
-        const [px, pz] = offsetPt(x, z, angle, ns * (width / 2 + 1.05), ts * 2.35);
-        if (!clearSpot(px, pz, 0.38)) continue;
+        const [px, pz] = offsetPt(x, z, angle, ns * (width / 2 + 1.3), ts * 3.6);
+        if (!clearSpot(px, pz, 0.3)) continue;
         const gy = heightAt(px, pz);
         dAdd(scene, 'crossingBollards', 'cyl', 'metal', px, gy + 0.43, pz,
           0.27, 0.9, 0.27, yawQuat(0), '#39444a', gy - 0.03);
@@ -4469,14 +5376,23 @@ function addCampusDetail(scene) {
           0.27, 0.22, 0.27, yawQuat(0), '#39444a');
         addCollider(px, pz, 0.29);
       }
-      const [px, pz] = offsetPt(x, z, angle, ns * (width / 2 + 1.35), 2.9);
-      if (!clearSpot(px, pz, 0.4)) continue;
-      const gy = heightAt(px, pz);
-      dAdd(scene, 'crossingSignPosts', 'cyl', 'metal', px, gy + 1.45, pz,
-        0.12, 2.95, 0.12, yawQuat(0), '#5c666b', gy - 0.03);
-      dAdd(scene, 'crossingSigns', 'oct', 'std', px, gy + 2.68, pz,
-        0.92, 0.92, 0.07, yawQuat(angle), '#e8c766');
-      addCollider(px, pz, 0.3);
+      let placedSign = false;
+      for (const ts of [2.9, -2.9, 4.2, -4.2]) {
+        const [px, pz] = offsetPt(x, z, angle, ns * (width / 2 + 1.35), ts);
+        if (inBuildingFast(px, pz) || roadEdgeDistance(px, pz) < 0.22) continue;
+        if (!clearOfLand(px, pz, ['parking', 'water', 'pitch', 'stadium'])) continue;
+        const gy = heightAt(px, pz);
+        dAdd(scene, 'crossingSignPosts', 'cyl', 'metal', px, gy + 1.45, pz,
+          0.12, 2.95, 0.12, yawQuat(0), '#5c666b', gy - 0.03);
+        // Fluorescent yellow-green diamond (was a yellow octagon).
+        pedSignFaces.push({ x: px, y: gy + 2.68, z: pz, face: angle });
+        addCollider(px, pz, 0.3);
+        placedSign = true;
+        break;
+      }
+      if (!placedSign && PLACEMENT) {
+        PLACEMENT.pedSignsMissing = (PLACEMENT.pedSignsMissing || 0) + 1;
+      }
     }
   }
 
@@ -4690,7 +5606,17 @@ function addCampusDetail(scene) {
     if (!clearOfLand(x, z, ['forest', 'fairway', 'green', 'tee'])) continue;
     // Mulch disc shrinks to the verge instead of painting over the
     // path/road beside street trees.
-    const mulchD = Math.min(4.4, roadEdgeDistance(x, z) * 2 - 0.25);
+    let mulchD = Math.min(4.4, roadEdgeDistance(x, z) * 2 - 0.25);
+    // Shrink off excluded land too (rims spilled onto fairways/parking).
+    for (let shrink = 0; shrink < 3 && mulchD >= 1.4; shrink += 1) {
+      const rimBad = [0, 1, 2, 3, 4, 5, 6, 7].some((k) => {
+        const a = (k / 8) * Math.PI * 2;
+        return !clearOfLand(x + Math.cos(a) * mulchD / 2, z + Math.sin(a) * mulchD / 2,
+          ['parking', 'pitch', 'stadium', 'fairway', 'green', 'tee', 'water']);
+      });
+      if (!rimBad) break;
+      mulchD *= 0.62;
+    }
     if (mulchD < 1.4) continue;
     dAdd(scene, 'treeMulchRings', 'disc', 'paint', x, heightAt(x, z) + 0.025, z,
       mulchD, 1, mulchD, slopeQuaternion(x, z, 0), '#6b5138', heightAt(x, z) + 0.025);
@@ -4719,27 +5645,43 @@ function addCampusDetail(scene) {
     const x = (rand() * 2 - 1) * (GAME_CONFIG.world.boundary - 12);
     const z = (rand() * 2 - 1) * (GAME_CONFIG.world.depthBoundary - 12);
     const r = 3.5 + rand() * 6;
-    // Whole disc on grass: centre clear of roads/paths by its radius
-    // (green discs used to paint over pavement and lot edges), and
-    // rim samples clear of buildings/excluded land.
+    const squash = 0.55 + rand() * 0.5;
+    const rot = rand() * 3;
+    // Whole rotated ellipse on grass: 8 rim samples clear of buildings,
+    // excluded land and road surfaces.
     if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < r / 2 + 0.25 || onExcludedLand(x, z)) continue;
-    if ([[r / 2, 0], [-r / 2, 0], [0, r / 2], [0, -r / 2]].some(
-      ([dx, dz]) => inBuildingFast(x + dx, z + dz) || onExcludedLand(x + dx, z + dz),
-    )) continue;
-    dAdd(scene, 'grassPatches', 'disc', 'paint', x, heightAt(x, z) + 0.012, z,
-      r, 1, r * (0.55 + rand() * 0.5), slopeQuaternion(x, z, rand() * 3),
+    const rimBad = [0, 1, 2, 3, 4, 5, 6, 7].some((k) => {
+      const a = (k / 8) * Math.PI * 2;
+      const lx = Math.cos(a) * r / 2; const lz = Math.sin(a) * r * squash / 2;
+      const px = x + lx * Math.cos(rot) + lz * Math.sin(rot);
+      const pz = z - lx * Math.sin(rot) + lz * Math.cos(rot);
+      return inBuildingFast(px, pz) || onExcludedLand(px, pz)
+        || roadEdgeDistance(px, pz) < 0;
+    });
+    if (rimBad) continue;
+    // +0.032 sits above forest (+0.014) and golf (+0.012) land tints;
+    // at +0.012 most patches were buried under those slabs.
+    dAdd(scene, 'grassPatches', 'disc', 'paint', x, heightAt(x, z) + 0.032, z,
+      r, 1, r * squash, slopeQuaternion(x, z, rot),
       ['#6b9a58', '#7fae66', '#5f8a4e', '#719c5d', '#86b96e'][Math.floor(rand() * 5)],
-      heightAt(x, z) + 0.012);
+      heightAt(x, z) + 0.032);
     patches += 1;
   }
+  if (PLACEMENT) PLACEMENT.grassPatches = patches;
   // Ornamental pines flanking the north-south quad brick walk.
   const fountain = CAMPUS_FEATURES.find((f) => f.kind === 'fountain');
   if (fountain) {
     for (let dz = -28; dz <= 22; dz += 9.5) {
       for (const side of [-1, 1]) {
-        const x = fountain.x + 0.3 + side * 5.4; const z = fountain.z + dz;
+        let x = fountain.x + 0.3 + side * 5.4; const z = fountain.z + dz;
         if (Math.hypot(x - fountain.x, z - fountain.z) < 11) continue;
-        if (inBuildingFast(x, z) || roadEdgeDistance(x, z) < 0.4) continue;
+        // Cone radius 1.25 m at body height: trunk must clear the
+        // footway by >1.45 m (east row hung 0.4-0.5 m over the walk).
+        for (const shift of [0, 1.0, 2.0]) {
+          x = fountain.x + 0.3 + side * (5.4 + shift);
+          if (roadEdgeDistance(x, z) > 1.45) break;
+        }
+        if (inBuildingFast(x, z) || roadEdgeDistance(x, z) <= 1.45) continue;
         const gy = heightAt(x, z);
         dAdd(scene, 'ornamentalPineTrunks', 'cyl', 'std', x, gy + 0.55, z,
           0.34, 1.2, 0.34, yawQuat(0), '#5d4632', gy - 0.04);
@@ -4799,7 +5741,7 @@ function addCampusDetail(scene) {
         // road like the wreath), not in a floating ring beside it.
         const lx = -(sideSign || 1) * 0.55 + Math.cos(t) * 0.55; const lz = 0;
         dAdd(scene, 'wreathBerries', 'sphere', 'std',
-          x + lx * Math.cos(angle) + lz * Math.sin(angle), gy + 3.1 + Math.sin(t) * 0.55,
+          x + lx * Math.cos(angle) + lz * Math.sin(angle), gy + 2.65 + Math.sin(t) * 0.55,
           z - lx * Math.sin(angle) + lz * Math.cos(angle),
           0.15, 0.15, 0.15, yawQuat(0), '#c23b47');
       }
@@ -4814,6 +5756,8 @@ function addCampusDetail(scene) {
     const dist = Math.hypot(bx - ax, bz - az);
     if (dist < 20 || dist > 48) continue;
     if ([0.25, 0.5, 0.75].some((t) => inBuildingFast(ax + (bx - ax) * t, az + (bz - az) * t))) continue;
+    if (CROSSINGS.some(([cx2, cz2]) => Math.hypot((ax + bx) / 2 - cx2, (az + bz) / 2 - cz2) < 7)) continue;
+    if (computeIntersections().some(([jx, jz]) => Math.hypot((ax + bx) / 2 - jx, (az + bz) / 2 - jz) < 9)) continue;
     spans += 1;
     for (let k = 1; k < 10; k += 1) {
       const t = k / 10;
@@ -4892,23 +5836,30 @@ function addCampusDetail(scene) {
       [feature.x - 4.5, feature.z - 4.5], [feature.x + 4.5, feature.z - 4.5],
       [feature.x - 4.5, feature.z + 4.5], [feature.x + 4.5, feature.z + 4.5],
     ]).min - 0.05;
-    const legs = [[-4.5, -4.5], [4.5, -4.5], [4.5, 4.5], [-4.5, 4.5]];
+    // Braces/ladder follow the leg taper (+/-5.2 base to +/-3.2 tank);
+    // the old fixed +/-4.5 square floated off the legs at both ends.
+    const legHalfAt = (y) => 5.2 - ((y + 1.5) / 35.5) * 2.0;
+    const legSigns = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
     for (let f = 0; f < 4; f += 1) {
-      const [ax, az] = legs[f]; const [bx, bz] = legs[(f + 1) % 4];
+      const [sax, saz] = legSigns[f]; const [sbx, sbz] = legSigns[(f + 1) % 4];
       for (const [y0, y1] of [[0.6, 17], [17, 33.5]]) {
-        dBeam(scene, 'waterTowerBraces', feature.x + ax, baseY + y0, feature.z + az,
-          feature.x + bx, baseY + y1, feature.z + bz, 0.09, '#8b979c');
-        dBeam(scene, 'waterTowerBraces', feature.x + bx, baseY + y0, feature.z + bz,
-          feature.x + ax, baseY + y1, feature.z + az, 0.09, '#8b979c');
+        dBeam(scene, 'waterTowerBraces',
+          feature.x + sax * legHalfAt(y0), baseY + y0, feature.z + saz * legHalfAt(y0),
+          feature.x + sbx * legHalfAt(y1), baseY + y1, feature.z + sbz * legHalfAt(y1),
+          0.09, '#8b979c');
+        dBeam(scene, 'waterTowerBraces',
+          feature.x + sbx * legHalfAt(y0), baseY + y0, feature.z + sbz * legHalfAt(y0),
+          feature.x + sax * legHalfAt(y1), baseY + y1, feature.z + saz * legHalfAt(y1),
+          0.09, '#8b979c');
       }
     }
     for (const s of [-0.45, 0.45]) {
-      dBeam(scene, 'waterTowerLadder', feature.x + s, baseY + 0.4, feature.z + 4.95,
-        feature.x + s, baseY + 34, feature.z + 4.95, 0.06, '#6a7276');
+      dBeam(scene, 'waterTowerLadder', feature.x + s, baseY + 0.4, feature.z + legHalfAt(0.4) + 0.35,
+        feature.x + s, baseY + 34, feature.z + legHalfAt(34) + 0.35, 0.06, '#6a7276');
     }
     for (let y = 1.6; y < 34; y += 2.2) {
-      dBox(scene, 'waterTowerLadderRungs', feature.x, baseY + y, feature.z + 4.95,
-        0.95, 0.09, 0.09, 0, '#6a7276', 'metal');
+      dBox(scene, 'waterTowerLadderRungs', feature.x, baseY + y,
+        feature.z + legHalfAt(y) + 0.35, 0.95, 0.09, 0.09, 0, '#6a7276', 'metal');
     }
     for (let k = 0; k < 18; k += 1) {
       const a0 = (k / 18) * Math.PI * 2; const a1 = ((k + 1) / 18) * Math.PI * 2;
@@ -4932,7 +5883,7 @@ function addCampusDetail(scene) {
     .filter((box) => box[1] - box[0] < 20 && box[3] - box[2] < 30)
     .map((box) => [(box[0] + box[1]) / 2, (box[2] + box[3]) / 2]);
   for (const [x, z] of tennisCentres) {
-    for (const sOff of [-5.0, 5.0]) { // doubles sidelines
+    for (const sOff of [-5.485, 5.485]) { // doubles sidelines (regulation)
       dSegment(scene, 'tennisDetailLines', x + sOff, z - 11.9, x + sOff, z + 11.9,
         0.22, 0.05, '#eef0e2', 'paint', 0.078);
     }
@@ -4951,7 +5902,7 @@ function addCampusDetail(scene) {
       dAdd(scene, 'tennisNetPosts', 'cyl', 'metal', x + sOff, gy + 0.55, z,
         0.16, 1.25, 0.16, yawQuat(0), '#20303a', gy - 0.04);
     }
-    dBox(scene, 'tennisNetTapes', x, heightAt(x, z) + 1.16, z,
+    dBox(scene, 'tennisNetTapes', x, heightAt(x, z) + 1.07, z,
       11.4, 0.1, 0.15, 0, '#f2f3ee');
   }
   // Diamond furniture for both fields, from the same NW-home geometry as
@@ -4969,17 +5920,7 @@ function addCampusDetail(scene) {
     ]) {
       dGroundBox(scene, 'baseballBases', bx, bz, 0.62, 0.14, 0.62, 0.78, '#f2f3ee', 'std', 0.055);
     }
-    // Backstop NW of home, diagonal across the corner.
-    for (let k = -2; k <= 2; k += 1) {
-      const px = home[0] - 4.5 + k * 2.1; const pz = home[1] - 4.5 - k * 2.1;
-      const gy = heightAt(px, pz);
-      dAdd(scene, 'backstopPosts', 'cyl', 'metal', px, gy + 1.8, pz,
-        0.14, 3.7, 0.14, yawQuat(0), '#39444a', gy - 0.04);
-    }
-    dBeam(scene, 'backstopRail',
-      home[0] - 8.7, heightAt(home[0], home[1]) + 3.6, home[1] - 0.3,
-      home[0] - 0.3, heightAt(home[0], home[1]) + 3.6, home[1] - 8.7,
-      0.07, '#39444a');
+    // Backstop mesh arc is built in addDiamond (posts + mesh + colliders).
     // Outfield fence along the SE arc of the real field polygon.
     const field = CAMPUS_LAND.find(
       (land) => land.kind === 'pitch' && pointInPoly(centre.x, centre.z, land.poly),
@@ -4993,6 +5934,15 @@ function addCampusDetail(scene) {
         if (mx < home[0] + 4 && mz < home[1] + basepath) continue;
         dSegment(scene, 'outfieldFence', ax, az, bx, bz,
           0.16, 1.15, '#2c5c40', 'std', 0.02);
+        const segLen = Math.hypot(bx - ax, bz - az);
+        for (let d = 0; d <= segLen; d += 6) {
+          const px = ax + (bx - ax) * (segLen ? d / segLen : 0);
+          const pz = az + (bz - az) * (segLen ? d / segLen : 0);
+          const gy = heightAt(px, pz);
+          dAdd(scene, 'outfieldFencePosts', 'cyl', 'metal', px, gy + 0.62, pz,
+            0.13, 1.3, 0.13, yawQuat(0), '#2c5c40', gy - 0.03);
+          addCollider(px, pz, 3.0);
+        }
       }
     }
     // Three-row bleacher behind home, facing the diamond.
@@ -5001,6 +5951,7 @@ function addCampusDetail(scene) {
       dGroundBox(scene, 'fieldBleachers', blx, blz - row * 1.05,
         12, 0.32 + row * 0.42, 0.95, 0, '#aeb8ba', 'std', 0.02);
     }
+    for (let dx = -5; dx <= 5; dx += 2.5) addCollider(blx + dx, blz - 1.05, 1.25);
   };
   const jannen = place('Jannen Field');
   if (jannen) diamondDetail(jannen, 27.43, 80, 270, [2, 164]);
@@ -5029,10 +5980,15 @@ function addCampusDetail(scene) {
   for (const [x, z] of [[-142, 338], [-60, 338], [-142, 432], [-60, 432]]) mastAt(x, z);
   for (const [x, z] of [[-146, 214], [-58, 214], [-146, 302], [-58, 302]]) mastAt(x, z);
   for (const x of [-248, -200, -155]) mastAt(x, -92, 12);
-  for (let row = 0; row < 3; row += 1) { // Weaver west-side bleacher
-    dGroundBox(scene, 'fieldBleachers', -140 - row * 1.05, 386,
-      0.95, 0.32 + row * 0.42, 12, 0, '#aeb8ba', 'std', 0.02);
+  for (const x of [-248, -200, -155]) mastAt(x, -53, 12); // south tennis masts
+  // Weaver west-side bleacher at the pitch edge on a concrete pad
+  // (was 5 m west of the polygon on bare grass, no colliders).
+  dGroundBox(scene, 'fieldBleacherPad', -137.6, 386, 4.6, 0.12, 13.5, 0, '#b9b4a6', 'std', 0.0);
+  for (let row = 0; row < 3; row += 1) {
+    dGroundBox(scene, 'fieldBleachers', -136.5 - row * 1.05, 386,
+      0.95, 0.32 + row * 0.42, 12, 0, '#aeb8ba', 'std', 0.1);
   }
+  for (let dz = -5; dz <= 5; dz += 2.5) addCollider(-137.6, 386 + dz, 1.25);
   // Golf furniture: flagstick + cup on every green, markers on every tee.
   for (const land of CAMPUS_LAND.filter((l) => l.kind === 'green')) {
     const [minX, maxX, minZ, maxZ] = polyBBox(land.poly);
@@ -5059,6 +6015,70 @@ function addCampusDetail(scene) {
     }
   }
 
+  // Textured sign legends.
+  signFaceMesh(stopSignFaces, (g, w, h) => {
+    g.clearRect(0, 0, w, h);
+    g.fillStyle = '#f2f3ee'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = `bold ${h * 0.34}px Arial`;
+    g.fillText('STOP', w / 2, h / 2);
+  }, 0.92, 0.92, 'stopSignFaces');
+  for (const limit of [25, 35]) {
+    signFaceMesh(speedSignFaces.filter((f) => f.limit === limit), (g, w, h) => {
+      g.fillStyle = '#f2f3ee'; g.fillRect(0, 0, w, h);
+      g.strokeStyle = '#20262b'; g.lineWidth = 8; g.strokeRect(8, 8, w - 16, h - 16);
+      g.fillStyle = '#20262b'; g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.font = `bold ${h * 0.17}px Arial`;
+      g.fillText('SPEED', w / 2, h * 0.2);
+      g.fillText('LIMIT', w / 2, h * 0.4);
+      g.font = `bold ${h * 0.42}px Arial`;
+      g.fillText(String(limit), w / 2, h * 0.74);
+    }, 0.95, 1.2, `speedLimitSignFaces${limit}`);
+  }
+  signFaceMesh(pedSignFaces, (g, w, h) => {
+    g.clearRect(0, 0, w, h);
+    g.save();
+    g.translate(w / 2, h / 2); g.rotate(Math.PI / 4);
+    g.fillStyle = '#c6e86c';
+    const d = w * 0.68;
+    g.fillRect(-d / 2, -d / 2, d, d);
+    g.strokeStyle = '#20262b'; g.lineWidth = 7; g.strokeRect(-d / 2, -d / 2, d, d);
+    g.restore();
+    // Pedestrian glyph.
+    g.fillStyle = '#20262b'; g.strokeStyle = '#20262b'; g.lineWidth = w * 0.055;
+    g.beginPath(); g.arc(w * 0.52, h * 0.3, w * 0.07, 0, Math.PI * 2); g.fill();
+    g.beginPath();
+    g.moveTo(w * 0.5, h * 0.38); g.lineTo(w * 0.46, h * 0.56);
+    g.lineTo(w * 0.36, h * 0.74); g.moveTo(w * 0.46, h * 0.56);
+    g.lineTo(w * 0.58, h * 0.68); g.lineTo(w * 0.6, h * 0.82);
+    g.moveTo(w * 0.49, h * 0.44); g.lineTo(w * 0.38, h * 0.56);
+    g.moveTo(w * 0.49, h * 0.44); g.lineTo(w * 0.62, h * 0.52);
+    g.stroke();
+  }, 0.95, 0.95, 'crossingSignFaces');
+  const drawIsa = (g, w, h, fg) => {
+    g.clearRect(0, 0, w, h);
+    g.fillStyle = fg; g.strokeStyle = fg; g.lineWidth = w * 0.07;
+    g.beginPath(); g.arc(w * 0.46, h * 0.2, w * 0.09, 0, Math.PI * 2); g.fill();
+    g.beginPath();
+    g.moveTo(w * 0.44, h * 0.3); g.lineTo(w * 0.42, h * 0.52);
+    g.lineTo(w * 0.66, h * 0.55); g.lineTo(w * 0.72, h * 0.76);
+    g.moveTo(w * 0.43, h * 0.38); g.lineTo(w * 0.6, h * 0.5);
+    g.stroke();
+    g.lineWidth = w * 0.06;
+    g.beginPath(); g.arc(w * 0.42, h * 0.68, w * 0.24, Math.PI * 0.15, Math.PI * 1.75); g.stroke();
+  };
+  signFaceMesh(isaGroundFaces, (g, w, h) => drawIsa(g, w, h, '#f2f3ee'),
+    1.5, 1.9, 'accessibleStallSymbols', true);
+  signFaceMesh(isaSignFaces, (g, w, h) => drawIsa(g, w, h, '#f2f3ee'),
+    0.62, 0.62, 'accessibleSignFaces');
+  if (PLACEMENT) {
+    PLACEMENT.signFaces = {
+      stop: stopSignFaces.length,
+      speed: speedSignFaces.length,
+      ped: pedSignFaces.length,
+      isaGround: isaGroundFaces.length,
+      isaSign: isaSignFaces.length,
+    };
+  }
 }
 
 // Drape everything built on the flat plane onto the real terrain:
@@ -5131,7 +6151,11 @@ const HERO_VEHICLES = [
 let HERO_SPOTS_CACHE = null;
 function resolveHeroSpots() {
   if (HERO_SPOTS_CACHE) return HERO_SPOTS_CACHE;
-  const candidates = parkingSpots(null, 1);
+  const layout = parkingLayout();
+  const keyOf = (x, z) => `${x.toFixed(2)},${z.toFixed(2)}`;
+  const candidates = layout.spots.filter(
+    ([x, z]) => !layout.reservedKeys.has(keyOf(x, z)),
+  );
   const used = new Set();
   const resolve = ([tx, tz, yaw]) => {
     let best = null;
@@ -5154,7 +6178,7 @@ function addHeroVehicles(scene) {
   HERO_VEHICLES.forEach((vehicle, vi) => {
     const spots = resolved[vi];
     for (const [x, z, yaw] of spots) {
-      addCollider(x, z, 2.2);
+      addCollider(x, z, 2.0);
       if (PLACEMENT) PLACEMENT.hero.push([x, z, yaw]);
     }
     new GLTFLoader().load(vehicle.url, (gltf) => {
@@ -5187,6 +6211,7 @@ export function createWorld(scene) {
     cars: [], hero: [], trees: [], lamps: [], signs: [], labels: [],
     entrances: [], crosswalks: [], lotSigns: [], pitchMarkings: [],
     diamonds: [], tennisCourts: [], banners: [], ornamentalPines: [],
+    entranceDetails: [], accessible: [], facilities: [], dashes: [],
     railCrossings: [], stadium: null,
   };
   scene.userData.placement = PLACEMENT;
@@ -5244,9 +6269,9 @@ export function createWorld(scene) {
     // fields etc. get labels below with everything else
   }
   for (const place of CAMPUS_LOCATIONS) {
-    if (['Academic', 'Administrative', 'Student Life and Dining', 'Guest Housing', 'Student Residences', 'Athletics', 'Engineering'].includes(place.cat)) {
-      addEntrance(scene, place);
-    }
+    if (place.kind !== 'building') continue;
+    const primary = addEntrance(scene, place);
+    addSecondaryEntrances(scene, place, primary);
   }
   addLandmarks(scene);
   addMapFeatures(scene);
@@ -5273,8 +6298,7 @@ export function createWorld(scene) {
     let lx = place.x; let lz = place.z;
     if (place.kind === 'building') {
       const matches = BUILDINGS.filter((b) => b.name && (b.name === place.name
-        || b.name.startsWith(place.name) || place.name.startsWith(b.name)
-        || b.name.includes(place.name)));
+        || place.name.startsWith(`${b.name.split('/')[0].trim()}/`)));
       if (matches.length && !matches.some((b) => pointInPoly(lx, lz, b.poly))) {
         const nearest = matches.reduce((best, b) => {
           const cx = b.poly.reduce((n, p) => n + p[0], 0) / b.poly.length;
@@ -5325,6 +6349,21 @@ export function createWorld(scene) {
     locationLabels.push({ sprite: label, x: lx, z: lz, name: place.name });
     PLACEMENT.labels.push({ name: place.name, x: lx, z: lz, y: labelY });
   }
+  // Nested FAC facilities as child POIs inside their host buildings
+  // (19 official facilities previously missing entirely). Small labels,
+  // shown only very close (Game.js caps them separately).
+  for (const fac of CAMPUS_FACILITIES) {
+    const label = makeLabel(fac.name, '#bfe3d8', 9);
+    label.position.set(fac.x, heightAt(fac.x, fac.z) + 8.5, fac.z);
+    label.visible = false;
+    tag(label, 'facilityLabel');
+    scene.add(label);
+    locationLabels.push({
+      sprite: label, x: fac.x, z: fac.z, name: fac.name,
+      isFacility: true, parent: fac.parent,
+    });
+    PLACEMENT.facilities.push({ name: fac.name, parent: fac.parent, x: fac.x, z: fac.z });
+  }
 
   // Brick entrance sign with gold letters and red flower bed, at the
   // University Avenue entrance facing north toward Maumee traffic.
@@ -5336,14 +6375,14 @@ export function createWorld(scene) {
   signBase.position.y = 1.82;
   signBase.castShadow = true;
   entrySign.add(signBase);
-  const signText = makeLabel('TRINE UNIVERSITY', '#f4d489', 16);
-  signText.position.set(0, 1.95, 0.8);
-  entrySign.add(signText);
+  const stoneCap = new THREE.Mesh(new THREE.BoxGeometry(17.4, 0.28, 1.25), mat('#cfc9ba'));
+  stoneCap.position.y = 3.72;
+  entrySign.add(stoneCap);
   const flowers = new THREE.Mesh(new THREE.BoxGeometry(17, 0.55, 1.7), mat('#a52a30'));
   flowers.position.set(0, 0.32, 1.5);
   entrySign.add(flowers);
   const signSnow = new THREE.Mesh(new THREE.BoxGeometry(17.4, 0.35, 1.2), mat('#edf2f7'));
-  signSnow.position.y = 3.8;
+  signSnow.position.y = 3.98;
   entrySign.add(signSnow);
   const entryY = terrainRange([
     [ENTRY_SIGN_POSITION.x - 8.5, ENTRY_SIGN_POSITION.z],
@@ -5354,6 +6393,15 @@ export function createWorld(scene) {
   entrySign.userData.noDrape = true;
   tag(entrySign, 'entrySign');
   scene.add(entrySign);
+  // Fixed lettering on both slab faces (was a floating billboard).
+  for (const [dz, rotY] of [[-0.48, Math.PI], [0.48, 0]]) {
+    fixedSignPlane(scene, {
+      text: 'TRINE UNIVERSITY', w: 15, h: 2.1,
+      x: ENTRY_SIGN_POSITION.x, y: entryY + 1.95,
+      z: ENTRY_SIGN_POSITION.z + dz, rotY,
+      bg: '#8a4b38', fg: '#f4d489', tagName: 'entrySignText',
+    });
+  }
   for (const dx of [-6, 0, 6]) addCollider(ENTRY_SIGN_POSITION.x + dx, ENTRY_SIGN_POSITION.z, 1.6);
   stringLights(scene,
     new THREE.Vector3(ENTRY_SIGN_POSITION.x - 8.5, entryY + 4.05, ENTRY_SIGN_POSITION.z - 0.8),
@@ -5393,40 +6441,57 @@ export function createWorld(scene) {
   // Real-campus signage/details (v0.30 verification): arena fascia, ARC
   // gable lettering, Ketner identity, Hershey wing zoning, blue
   // directional signs at the avenue entrance, median tree row.
-  const signAt = (text, color, width, x, y, z) => {
-    const s = makeLabel(text, color, width);
-    s.position.set(x, y, z);
-    scene.add(s);
-    return s;
+  // Fixed lettering planes on the entrance-facing (east) walls of the
+  // sports halls, sized/placed from the footprint bbox. Elevations are
+  // sensible placements, not surveyed sign positions.
+  const eastWallSign = (placeName, text, w, h, yOff, bg, fg) => {
+    const placeItem = CAMPUS_LOCATIONS.find((p) => p.name.includes(placeName));
+    if (!placeItem) return;
+    const footprint = BUILDINGS.find((b) => b.name === placeItem.name)
+      || BUILDINGS.find((b) => b.name && placeItem.name.startsWith(b.name.split('/')[0].trim()));
+    if (!footprint) return;
+    const [bMinX, bMaxX, bMinZ, bMaxZ] = polyBBox(footprint.poly);
+    fixedSignPlane(scene, {
+      text, w, h,
+      x: bMaxX + 0.35, y: buildingBaseY(footprint) + yOff,
+      z: (bMinZ + bMaxZ) / 2, rotY: Math.PI / 2, bg, fg,
+      tagName: 'sportsSign',
+    });
   };
   const arena = CAMPUS_LOCATIONS.find((p) => p.name.includes('Thunder Ice Arena'));
   if (arena) {
-    signAt('THUNDER ICE ARENA', '#ffffff', 30, arena.x, heightAt(arena.x, arena.z) + 13.5, arena.z - 48);
-    // Brick plinth inside the arena footprint (54x96 spilled past the
-    // south wall onto the service road).
-    const brickBase = new THREE.Mesh(new THREE.BoxGeometry(50, 3.6, 88), mat('#a34d3d', { roughness: 0.95 }));
+    eastWallSign('Thunder Ice Arena', 'THUNDER ICE ARENA', 30, 3, 11.5, '#17365d', '#ffffff');
+    // Brick plinth shrunk inside the notched footprint (corners of the
+    // old 50x88 box stood outside the walls).
+    const brickBase = new THREE.Mesh(new THREE.BoxGeometry(44, 3.6, 80), mat('#a34d3d', { roughness: 0.95 }));
     brickBase.position.set(arena.x, heightAt(arena.x, arena.z) + 1.6, arena.z - 4);
     brickBase.userData.noDrape = true; tag(brickBase, 'arenaBrickBase');
     scene.add(brickBase);
   }
-  const arc = CAMPUS_LOCATIONS.find((p) => p.name.includes('Athletic and Recreation'));
-  if (arc) signAt('TRINE', '#16294d', 26, arc.x, heightAt(arc.x, arc.z) + 19, arc.z - 40);
+  eastWallSign('Athletic and Recreation', 'TRINE', 24, 4.5, 12.5, '#f4f4f0', '#16294d');
+  eastWallSign('Hershey Hall', 'KETNER SPORTS CENTER', 26, 3, 8.2, '#17365d', '#e8c766');
+  eastWallSign('MTI Center', 'MTI CENTER', 24, 3.5, 10.5, '#17365d', '#f2c94c');
   const hershey = CAMPUS_LOCATIONS.find((p) => p.name.includes('Hershey Hall'));
   if (hershey) {
-    signAt('KETNER SPORTS CENTER', '#e8c766', 24, hershey.x, heightAt(hershey.x, hershey.z) + 12, hershey.z - 30);
     const southWing = new THREE.Mesh(new THREE.BoxGeometry(72, 4.2, 3), mat('#a34d3d', { roughness: 0.95 }));
     southWing.position.set(hershey.x, heightAt(hershey.x, hershey.z) + 2, hershey.z + 58);
     southWing.userData.noDrape = true; tag(southWing, 'hersheyBrickWing');
     scene.add(southWing);
-    // No freestanding east "wing": the old 3x110 m wall stood in the
-    // parking lot east of Hershey, detached from the building.
   }
   for (const [sx, sz, label] of [[372, -372, 'ADMISSIONS ->'], [400, -372, '<- ATHLETICS'], [386, -330, 'WELCOME CENTER ->']]) {
     if (roadEdgeDistance(sx, sz) < 0.4) continue;
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 2.4, 6), mat('#39444a'));
     pole.position.set(sx, heightAt(sx, sz) + 1.2, sz);
     pole.userData.noDrape = true; scene.add(pole);
-    signAt(label, '#9fd0ff', 7, sx, heightAt(sx, sz) + 2.7, sz);
+    // Fixed double-faced board (was a billboard sprite on a pole).
+    for (const rotY of [0, Math.PI]) {
+      fixedSignPlane(scene, {
+        text: label, w: 5.2, h: 1.0,
+        x: sx, y: heightAt(sx, sz) + 2.7, z: sz + (rotY ? -0.05 : 0.05),
+        rotY, bg: '#17365d', fg: '#9fd0ff', tagName: 'directionalSign',
+      });
+    }
+    addCollider(sx, sz, 0.3);
   }
   // No trees in the University Avenue median sliver: it is ~2.8 m wide,
   // so a 1.5-scale cone (radius ~1.9 m from 0.7 m up) hung over both
@@ -5439,7 +6504,9 @@ export function createWorld(scene) {
     for (let t = -0.5; t <= 0.51; t += 0.125) {
       const px = x + w * t; const pz = z + d * t;
       if (roadEdgeDistance(px, pz) < 1.2 || inAnyBuilding(px, pz)
-        || inLandKind(px, pz, 'water')) return false;
+        || inLandKind(px, pz, 'water') || inLandKind(px, pz, 'fairway')
+        || inLandKind(px, pz, 'green') || inLandKind(px, pz, 'tee')
+        || inLandKind(px, pz, 'parking') || inLandKind(px, pz, 'pitch')) return false;
     }
     return true;
   };

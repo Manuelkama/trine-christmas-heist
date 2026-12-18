@@ -67,7 +67,7 @@ describe('Depot Grill Party v0.33.1 fixes', () => {
   });
 });
 
-describe('Depot Grill Party v0.34.0 placement audit', () => {
+describe('Depot Grill Party v0.35.0 placement audit', () => {
   const audit = auditPartyPlacement();
   it('encloses the interior away from the exterior shell', () => {
     // Rotated solid Depot extrusion + skirt/window units sliced the
